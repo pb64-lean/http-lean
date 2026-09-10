@@ -1,0 +1,7 @@
+load("@rules_lean//lean:defs.bzl", "lean_test")
+
+lean_test(
+    name = "public_api_test",
+    srcs = ["PublicApiTest.lean"],
+    deps = ["@http_lean//:http_lean"],
+)

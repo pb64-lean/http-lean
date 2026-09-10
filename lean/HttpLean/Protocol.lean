@@ -1,0 +1,128 @@
+import HttpLean.Types
+import HttpLean.Url
+
+namespace HttpLean.Protocol
+
+open Std.Http.Protocol.H1
+
+/-- Token methods except CONNECT are supported. Tunnels/upgrades stay in the
+existing HTTP/2 and WebSocket libraries, which own those protocol transitions. -/
+def renderHead (config : Config) (request : Request) (url : Url.Uri) (bodyLength : Nat) :
+    Except Error ByteArray := do
+  if (Std.Http.Header.Name.ofString? request.method).isNone || request.method == "CONNECT" then
+    throw .invalidMethod
+  if bodyLength > config.maximumRequestBytes then throw .requestTooLarge
+  if url.requestTarget.toUTF8.size > 8192 then throw .invalidUrl
+  match Std.Http.RequestTarget.parse? url.requestTarget with
+  | some (.originForm _ _) => pure ()
+  | _ => throw .invalidUrl
+  let mut lines := ""
+  let mut size := 0
+  for (name, value) in request.headers do
+    if (Std.Http.Header.Name.ofString? name).isNone ||
+        (Std.Http.Header.Value.ofString? value).isNone then throw .invalidHeader
+    if #["host", "content-length", "transfer-encoding", "connection", "upgrade", "expect", "trailer", "proxy-authorization"].contains name.toLower then
+      throw .invalidHeader
+    size := size + name.toUTF8.size + value.toUTF8.size + 4
+    if size > config.maximumHeaderBytes then throw .invalidHeader
+    lines := lines ++ name ++ ": " ++ value ++ "\r\n"
+  let headers := "Host: " ++ url.authority ++ "\r\nContent-Length: " ++ toString bodyLength ++
+    "\r\n" ++ lines ++ "\r\n"
+  if headers.toUTF8.size > config.maximumHeaderBytes then throw .invalidHeader
+  pure (request.method ++ " " ++ url.requestTarget ++ " HTTP/1.1\r\n" ++ headers).toUTF8
+
+def renderRequest (config : Config) (request : Request) (url : Url.Uri) :
+    Except Error ByteArray := do
+  pure ((← renderHead config request url request.body.size) ++ request.body)
+
+/-- The body is drained after every feed. Retained memory is bounded by one
+transport chunk plus Std's bounded header/framing lookahead. -/
+structure Decoder where
+  private machine : Machine .sending
+  private head : Option Std.Http.Response.Head := none
+  private chunks : Array ByteArray := #[]
+  private bytes : Nat := 0
+  private maximum : Nat
+  private isHead : Bool := false
+
+def Decoder.create (config : Config) (method : String) (maximum : Nat) : Decoder := {
+  maximum
+  isHead := method == "HEAD"
+  machine := {
+    reader := { state := .needStartLine }
+    writer := { state := .closed }
+    config := {
+      maxMessages := 2
+      maxHeaderBytes := config.maximumHeaderBytes
+      maxBodySize := if method == "HEAD" then 2 ^ 256 else max maximum 1
+      enableKeepAlive := true
+      agentName := none
+    }
+  }
+}
+
+private def checkMachine (machine : Machine .sending) : Except Error Unit :=
+  match machine.error with
+  | some .entityTooLarge => .error .responseTooLarge
+  | some _ => .error .protocol
+  | none => .ok ()
+
+private partial def drain (decoder : Decoder) : Except Error Decoder := do
+  let (machine, chunk?) := decoder.machine.pullBody
+  checkMachine machine
+  let decoder := { decoder with machine }
+  match chunk? with
+  | none => pure decoder
+  | some chunk =>
+      let bytes := decoder.bytes + chunk.chunk.data.size
+      if bytes > decoder.maximum then throw .responseTooLarge
+      let decoder := { decoder with bytes, chunks := decoder.chunks.push chunk.chunk.data }
+      if chunk.final then pure decoder else drain decoder
+
+private partial def advance (decoder : Decoder) : Except Error Decoder := do
+  let (machine, step) := decoder.machine.step
+  checkMachine machine
+  if !step.output.isEmpty then throw .protocol
+  let mut decoder := { decoder with machine }
+  for event in step.events do
+    match event with
+    | .endHeaders head =>
+        if head.status.toCode == 101 then throw .protocol
+        if !head.status.isInformational then
+          if decoder.head.isSome then throw .protocol
+          decoder := { decoder with head := some head }
+          if decoder.isHead then
+            decoder := { decoder with machine := { decoder.machine with
+              reader := { decoder.machine.reader with state := .complete } } }
+    | .failed .entityTooLarge => throw .responseTooLarge
+    | .failed _ => throw .protocol
+    | _ => pure ()
+  decoder ← drain decoder
+  if decoder.machine.canPullBodyNow then advance decoder else pure decoder
+
+def Decoder.feed (decoder : Decoder) (bytes : ByteArray) : Except Error Decoder :=
+  advance { decoder with machine := decoder.machine.feed bytes }
+
+def Decoder.finish (decoder : Decoder) : Except Error Decoder := do
+  let decoder ← advance { decoder with machine := decoder.machine.noMoreInput }
+  if !(decoder.machine.isReaderComplete || decoder.machine.isReaderClosed) || decoder.head.isNone then
+    throw .protocol
+  pure decoder
+
+def Decoder.takeChunks (decoder : Decoder) : Array ByteArray × Decoder :=
+  (decoder.chunks, { decoder with chunks := #[] })
+
+def Decoder.status? (decoder : Decoder) : Option Nat :=
+  decoder.head.map (·.status.toCode.toNat)
+
+def Decoder.completed? (decoder : Decoder) : Except Error (Option (Response × Bool)) := do
+  checkMachine decoder.machine
+  unless decoder.machine.isReaderComplete || decoder.machine.isReaderClosed do return none
+  let some head := decoder.head | return none
+  if decoder.machine.reader.input.remainingBytes != 0 then throw .protocol
+  pure <| some ({
+    status := head.status.toCode.toNat
+    headers := head.headers.toArray.map fun (name, value) => (toString name, toString value)
+  }, decoder.machine.keepAlive && !decoder.machine.reader.noMoreInput)
+
+end HttpLean.Protocol

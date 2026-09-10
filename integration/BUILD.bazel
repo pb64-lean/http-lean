@@ -1,0 +1,10 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+sh_test(
+    name = "network_test",
+    srcs = ["network_test.sh"],
+    data = ["network_test.py", "//lean:network_bin"],
+    env_inherit = ["PATH"],
+    tags = ["no-sandbox"],
+    timeout = "short",
+)

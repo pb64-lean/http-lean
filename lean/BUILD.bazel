@@ -1,0 +1,51 @@
+load("@rules_lean//lean:defs.bzl", "lean_assurance_test", "lean_binary", "lean_library", "lean_test")
+package(default_visibility = ["//visibility:public"])
+
+lean_library(
+    name = "http_lean",
+    srcs = ["HttpLean.lean", "HttpLean/Url.lean", "HttpLean/Types.lean", "HttpLean/Protocol.lean", "HttpLean/Client.lean", "HttpLean/Server.lean"],
+    strip_module_prefix = "lean",
+)
+
+lean_assurance_test(
+    name = "core_assurance",
+    policy_mode = "exact",
+    module_prefixes = ["HttpLean"],
+    principal_theorems = [],
+    principal_theorem_types = {},
+    allowed_axioms = ["propext", "Classical.choice", "Quot.sound"],
+    expected_unsafe_constants = [],
+    expected_partial_definitions = [
+        "HttpLean.Protocol.drain",
+        "HttpLean.Protocol.advance",
+        "HttpLean.Client.receive",
+        "HttpLean.Client.sendUpload",
+        "HttpLean.Server.readBody.loop",
+    ],
+    expected_opaque_constants = [],
+    expected_implemented_by = {},
+    expected_extern_declarations = {},
+    expected_native_targets = [],
+    deps = [":http_lean"],
+)
+
+lean_library(
+    name = "transport",
+    srcs = ["HttpLean/Transport.lean"],
+    strip_module_prefix = "lean",
+    deps = [":http_lean", "@http2_lean//:http2_client", "@http2_lean//:name_resolver", "@http2_lean//:trust_anchors"],
+)
+
+lean_test(
+    name = "http_test",
+    srcs = ["Test/Main.lean"],
+    strip_module_prefix = "lean",
+    deps = [":http_lean"],
+)
+
+lean_binary(
+    name = "network_bin",
+    srcs = ["Test/Loopback.lean"],
+    strip_module_prefix = "lean",
+    deps = [":transport"],
+)

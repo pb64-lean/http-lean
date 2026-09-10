@@ -1,0 +1,36 @@
+module(name = "http-lean-downstream", version = "0.0.0")
+
+bazel_dep(name = "rules_lean", version = "0.1.0")
+bazel_dep(name = "rules_shell", version = "0.6.1")
+archive_override(
+    module_name = "rules_lean",
+    integrity = "sha256-tPQDP5DWBNcwtCbZVLPkNqeFjKjWzJulx05ScxooN6M=",
+    strip_prefix = "rules_lean-ac0ad9a76428a9aa05f885a53bab6eb302682649",
+    urls = ["https://github.com/pb64-lean/rules_lean/archive/ac0ad9a76428a9aa05f885a53bab6eb302682649.tar.gz"],
+)
+bazel_dep(name = "http2-lean", version = "0.1.0", repo_name = "http2_lean")
+archive_override(
+    module_name = "http2-lean",
+    integrity = "sha256-JkQPBLVdgICr3ZWYejr6iDQ1aYHHYS5VEFK9IOkgGeY=",
+    strip_prefix = "http2-lean-4dfaa5686ccdc3e90251d7146496a9708d2752d1",
+    urls = ["https://github.com/pb64-lean/http2-lean/archive/4dfaa5686ccdc3e90251d7146496a9708d2752d1.tar.gz"],
+)
+bazel_dep(name = "tls13-lean", version = "0.1.0", repo_name = "tls13_lean")
+archive_override(
+    module_name = "tls13-lean",
+    integrity = "sha256-wInyKUe/AxXRSO2YaKwpqgbBU/ek9UG+eYPAeGvpe6c=",
+    strip_prefix = "tls13-lean-4fa14fe068d9ea17c85294a6a27c224b2de5cddb",
+    urls = ["https://github.com/pb64-lean/tls13-lean/archive/4fa14fe068d9ea17c85294a6a27c224b2de5cddb.tar.gz"],
+)
+lean = use_extension("@rules_lean//lean:extensions.bzl", "lean", dev_dependency = True)
+lean.nix_toolchain(
+    name = "lean4",
+    attr = "lean4_upstream_std",
+    nix_file = "@rules_lean//:nixpkgs.nix",
+    nix_file_deps = ["@rules_lean//:nixpkgs.json"],
+)
+use_repo(lean, "lean4_toolchain")
+register_toolchains("@lean4_toolchain//:all", dev_dependency = True)
+
+bazel_dep(name = "http-lean", version = "0.1.0", repo_name = "http_lean")
+local_path_override(module_name = "http-lean", path = "../..")

@@ -1,0 +1,4 @@
+package(default_visibility = ["//visibility:public"])
+alias(name = "http_lean", actual = "//lean:http_lean")
+alias(name = "transport", actual = "//lean:transport")
+test_suite(name = "http_test", tests = ["//lean:http_test"])
