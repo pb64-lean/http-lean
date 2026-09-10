@@ -63,6 +63,16 @@ the existing H2/WS libraries retain those protocol owners.
   Server request targets are Std's structured serialization, **not** a raw-wire
   signing input.
 
+The redirect constructor has kernel-checked contracts:
+`Client.redirectRequest_target` identifies the resolved Location target;
+`redirectRequest_safeMethod` restricts successful results to GET or HEAD;
+`redirectRequest_crossOrigin` proves that foreign targets receive no caller
+headers or body; and `redirectRequest_sameOrigin` proves origin preservation
+under same-origin policy. The origin key includes scheme, lower-case host, and
+effective port. These proofs cover request construction. URI parsing and TLS
+authentication retain their own contracts. The core assurance target pins the
+theorem statements and checks their axiom closure.
+
 ## Deadline support boundary
 
 `sendBefore request deadlineMs` and `streamBefore request deadlineMs sink` accept

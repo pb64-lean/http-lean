@@ -60,6 +60,33 @@ private def protocolTests : IO Unit := do
   check ((Protocol.renderRequest {} { url := uri.absoluteUri, headers := #[("X", "a\r\nb")] } uri).isError) "header injection"
   check ((Protocol.renderRequest {} { url := uri.absoluteUri, headers := #[("Content-Length", "5")] } uri).isError) "caller framing denied"
 
+private def redirectTests : IO Unit := do
+  let current ← ok <| Url.parseInitial "https://a.test/start"
+  let headers := #[("Authorization", "secret"), ("X-Custom-Credential", "secret"),
+    ("Content-Type", "application/json")]
+  for status in #[301, 302, 303, 307, 308] do
+    for method in #["GET", "HEAD", "POST", "PUT", "DELETE"] do
+      for body in #[ByteArray.empty, "payload".toUTF8] do
+        let request : Request := { url := current.absoluteUri, method, headers, body }
+        let response : Response := { status, headers := #[("LoCaTiOn", "https://b.test/next")] }
+        let result := Client.redirectRequest (.stripCrossOrigin 2) request current response
+        let rewritten := status == 303 && method != "HEAD"
+        let permitted := rewritten || ((method == "GET" || method == "HEAD") && body.isEmpty)
+        check (result.isOk == permitted) "cross-origin redirect admission matrix"
+        if let .ok next := result then
+          check (next.headers.isEmpty && next.body.isEmpty) "cross-origin payload isolation"
+          check (next.method == (if rewritten then "GET" else method)) "redirect method selection"
+        check ((Client.redirectRequest (.sameOrigin 2) request current response).isError)
+          "same-origin policy rejects foreign destination"
+  let request : Request := { url := current.absoluteUri, headers }
+  let response : Response := { status := 302, headers := #[("location", "https://a.test:443/next")] }
+  let next ← ok <| Client.redirectRequest (.sameOrigin 2) request current response
+  check (next.headers == headers) "equivalent default port preserves same-origin headers"
+  check ((Client.redirectRequest .disabled request current response).isError) "disabled redirects"
+  let ambiguous := { response with headers := response.headers.push ("LOCATION", "/other") }
+  check ((Client.redirectRequest (.sameOrigin 2) request current ambiguous).isError)
+    "duplicate Location fields denied"
+
 private structure Fake where
   connector : Connector
   opened : IO.Ref Nat
@@ -239,6 +266,7 @@ private def absoluteDeadlineTests : IO Unit := do
 
 def main : IO Unit := do
   protocolTests
+  redirectTests
   clientTests
   uploadTests
   serverTests

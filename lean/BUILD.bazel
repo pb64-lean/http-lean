@@ -11,8 +11,18 @@ lean_assurance_test(
     name = "core_assurance",
     policy_mode = "exact",
     module_prefixes = ["HttpLean"],
-    principal_theorems = [],
-    principal_theorem_types = {},
+    principal_theorems = [
+        "HttpLean.Client.redirectRequest_target",
+        "HttpLean.Client.redirectRequest_safeMethod",
+        "HttpLean.Client.redirectRequest_crossOrigin",
+        "HttpLean.Client.redirectRequest_sameOrigin",
+    ],
+    principal_theorem_types = {
+        "HttpLean.Client.redirectRequest_target": "∀ (policy : HttpLean.RedirectPolicy) (request next : HttpLean.Request) (current : HttpLean.Url.Uri) (response : HttpLean.Response), HttpLean.Client.redirectRequest policy request current response = .ok next → ∃ location target, response.headers.get? \"location\" = some location ∧ HttpLean.Url.resolveLocation current location = .ok target ∧ next.url = target.absoluteUri",
+        "HttpLean.Client.redirectRequest_safeMethod": "∀ (policy : HttpLean.RedirectPolicy) (request next : HttpLean.Request) (current : HttpLean.Url.Uri) (response : HttpLean.Response), HttpLean.Client.redirectRequest policy request current response = .ok next → next.method = \"GET\" ∨ next.method = \"HEAD\"",
+        "HttpLean.Client.redirectRequest_crossOrigin": "∀ (policy : HttpLean.RedirectPolicy) (request next : HttpLean.Request) (current target : HttpLean.Url.Uri) (response : HttpLean.Response) (location : String), response.headers.get? \"location\" = some location → HttpLean.Url.resolveLocation current location = .ok target → HttpLean.Client.origin current ≠ HttpLean.Client.origin target → HttpLean.Client.redirectRequest policy request current response = .ok next → next.headers = #[] ∧ next.body = ByteArray.empty",
+        "HttpLean.Client.redirectRequest_sameOrigin": "∀ (maximum : Nat) (request next : HttpLean.Request) (current target : HttpLean.Url.Uri) (response : HttpLean.Response) (location : String), response.headers.get? \"location\" = some location → HttpLean.Url.resolveLocation current location = .ok target → HttpLean.Client.redirectRequest (.sameOrigin maximum) request current response = .ok next → HttpLean.Client.origin current = HttpLean.Client.origin target",
+    },
     allowed_axioms = ["propext", "Classical.choice", "Quot.sound"],
     expected_unsafe_constants = [],
     expected_partial_definitions = [

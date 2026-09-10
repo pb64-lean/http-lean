@@ -24,7 +24,8 @@ private structure State where
   active : Nat := 0
   idle : Array Idle := #[]
 
-private def origin (url : Url.Uri) : String :=
+/-- Origin key shared by redirect policy and connection pooling. -/
+def origin (url : Url.Uri) : String :=
   s!"{url.scheme.text}://{(toString url.host).toLower}:{url.effectivePort}"
 
 private def redirectStatus (status : Nat) : Bool :=
@@ -34,14 +35,8 @@ private def maxRedirects : RedirectPolicy → Nat
   | .disabled => 0
   | .sameOrigin count | .stripCrossOrigin count => count
 
-/-- No implicit POST-to-GET rewriting. Redirecting an unsafe method is denied
-except 303, whose defined semantics explicitly replace it with a bodyless GET. -/
-def redirectRequest (policy : RedirectPolicy) (request : Request)
-    (current : Url.Uri) (response : Response) : Except Error Request := do
-  let some location := response.headers.get? "location" | throw .redirectDenied
-  if (response.headers.filter fun pair => pair.1.toLower == "location").size != 1 then
-    throw .redirectDenied
-  let target ← (Url.resolveLocation current location).mapError fun _ => Error.redirectDenied
+private def redirectTo (policy : RedirectPolicy) (request : Request)
+    (current target : Url.Uri) (response : Response) : Except Error Request := do
   let same := origin current == origin target
   match policy with
   | .disabled => throw .redirectDenied
@@ -61,6 +56,108 @@ def redirectRequest (policy : RedirectPolicy) (request : Request)
     body := if rewritten then ByteArray.empty else request.body
     headers
   }
+
+/-- No implicit POST-to-GET rewriting. Redirecting an unsafe method is denied
+except 303, whose defined semantics explicitly replace it with a bodyless GET. -/
+def redirectRequest (policy : RedirectPolicy) (request : Request)
+    (current : Url.Uri) (response : Response) : Except Error Request := do
+  let some location := response.headers.get? "location" | throw .redirectDenied
+  if (response.headers.filter fun pair => pair.1.toLower == "location").size != 1 then
+    throw .redirectDenied
+  let target ← (Url.resolveLocation current location).mapError fun _ => Error.redirectDenied
+  redirectTo policy request current target response
+
+private theorem redirectTo_safeMethod (policy : RedirectPolicy) (request next : Request)
+    (current target : Url.Uri) (response : Response)
+    (success : redirectTo policy request current target response = .ok next) :
+    next.method = "GET" ∨ next.method = "HEAD" := by
+  cases policy <;>
+    simp only [redirectTo, bind, Except.bind, pure, Except.pure, throw, throwThe] at success
+  all_goals repeat first | contradiction | split at success
+  all_goals cases success
+  all_goals simp_all
+  all_goals by_cases request.method = "GET" <;> simp_all
+
+private theorem redirectTo_url (policy : RedirectPolicy) (request next : Request)
+    (current target : Url.Uri) (response : Response)
+    (success : redirectTo policy request current target response = .ok next) :
+    next.url = target.absoluteUri := by
+  cases policy <;>
+    simp only [redirectTo, bind, Except.bind, pure, Except.pure, throw, throwThe] at success
+  all_goals repeat first | contradiction | split at success
+  all_goals cases success
+  all_goals rfl
+
+/-- A successful redirect uses the target resolved from the response Location. -/
+theorem redirectRequest_target (policy : RedirectPolicy) (request next : Request)
+    (current : Url.Uri) (response : Response)
+    (success : redirectRequest policy request current response = .ok next) :
+    ∃ location target, response.headers.get? "location" = some location ∧
+      Url.resolveLocation current location = .ok target ∧ next.url = target.absoluteUri := by
+  cases located : response.headers.get? "location" with
+  | none => simp [redirectRequest, located] at success
+  | some location =>
+    simp only [redirectRequest, located, bind, Except.bind, pure, Except.pure,
+      throw, throwThe] at success
+    split at success
+    · contradiction
+    · cases resolved : Url.resolveLocation current location with
+      | error error => simp [resolved, Except.mapError] at success
+      | ok target =>
+        simp only [resolved, Except.mapError] at success
+        exact ⟨location, target, rfl, resolved, redirectTo_url _ _ _ _ _ _ success⟩
+
+/-- A successful redirect only constructs a GET or HEAD request. -/
+theorem redirectRequest_safeMethod (policy : RedirectPolicy) (request next : Request)
+    (current : Url.Uri) (response : Response)
+    (success : redirectRequest policy request current response = .ok next) :
+    next.method = "GET" ∨ next.method = "HEAD" := by
+  simp only [redirectRequest, bind, Except.bind, pure, Except.pure, throw, throwThe,
+    Except.mapError] at success
+  repeat first | contradiction | split at success
+  all_goals first
+    | exact redirectTo_safeMethod _ _ _ _ _ _ success
+    | change (Except.error Error.redirectDenied : Except Error Request) = .ok next at success
+      contradiction
+
+/-- Crossing an origin boundary removes every caller header and body byte. -/
+theorem redirectRequest_crossOrigin (policy : RedirectPolicy) (request next : Request)
+    (current target : Url.Uri) (response : Response) (location : String)
+    (located : response.headers.get? "location" = some location)
+    (resolved : Url.resolveLocation current location = .ok target)
+    (different : origin current ≠ origin target)
+    (success : redirectRequest policy request current response = .ok next) :
+    next.headers = #[] ∧ next.body = ByteArray.empty := by
+  simp only [redirectRequest, located, resolved, bind, Except.bind, pure, Except.pure,
+    throw, throwThe, Except.mapError] at success
+  split at success
+  · contradiction
+  · cases policy <;>
+      simp only [redirectTo, bind, Except.bind, pure, Except.pure, throw, throwThe] at success
+    all_goals repeat first | contradiction | split at success
+    all_goals cases success
+    all_goals simp_all
+    all_goals
+      apply ByteArray.ext
+      have empty : request.body.isEmpty = true := by assumption
+      have zero : request.body.data.size = 0 := by
+        simpa only [ByteArray.isEmpty, beq_iff_eq, ByteArray.size_data] using empty
+      exact Array.eq_empty_of_size_eq_zero zero
+
+/-- Same-origin policy only accepts targets with the original origin key. -/
+theorem redirectRequest_sameOrigin (maximum : Nat) (request next : Request)
+    (current target : Url.Uri) (response : Response) (location : String)
+    (located : response.headers.get? "location" = some location)
+    (resolved : Url.resolveLocation current location = .ok target)
+    (success : redirectRequest (.sameOrigin maximum) request current response = .ok next) :
+    origin current = origin target := by
+  by_cases same : origin current = origin target
+  · exact same
+  · simp only [redirectRequest, located, resolved, bind, Except.bind, pure, Except.pure,
+      throw, throwThe, Except.mapError] at success
+    split at success
+    · contradiction
+    · simp [redirectTo, same, throw, throwThe, bind, Except.bind] at success
 
 private def safeClose (connection : Connection) : IO Unit :=
   try connection.close catch _ => pure ()

@@ -1,5 +1,15 @@
 import HttpLean
 
+example (policy : HttpLean.RedirectPolicy) (request next : HttpLean.Request)
+    (current target : HttpLean.Url.Uri) (response : HttpLean.Response) (location : String)
+    (located : response.headers.get? "location" = some location)
+    (resolved : HttpLean.Url.resolveLocation current location = .ok target)
+    (different : HttpLean.Client.origin current ≠ HttpLean.Client.origin target)
+    (success : HttpLean.Client.redirectRequest policy request current response = .ok next) :
+    next.headers = #[] ∧ next.body = ByteArray.empty :=
+  HttpLean.Client.redirectRequest_crossOrigin policy request next current target response location
+    located resolved different success
+
 def main : IO Unit := do
   let peer : HttpLean.Connector := fun _ _ => pure (.ok {
     send := fun _ _ => pure (.ok ())
