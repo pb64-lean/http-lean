@@ -2,9 +2,29 @@ load("@rules_lean//lean:defs.bzl", "lean_assurance_test", "lean_binary", "lean_l
 package(default_visibility = ["//visibility:public"])
 
 lean_library(
-    name = "http_lean",
-    srcs = ["HttpLean.lean", "HttpLean/Url.lean", "HttpLean/Types.lean", "HttpLean/Protocol.lean", "HttpLean/Client.lean", "HttpLean/Server.lean"],
+    name = "primitives",
+    srcs = ["HttpLean/Validation.lean", "HttpLean/Encoding.lean", "HttpLean/Body.lean"],
     strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "response",
+    srcs = ["HttpLean/Response.lean"],
+    strip_module_prefix = "lean",
+    deps = [":primitives"],
+)
+
+lean_library(
+    name = "url",
+    srcs = ["HttpLean/Url.lean"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "http_lean",
+    srcs = ["HttpLean.lean", "HttpLean/Types.lean", "HttpLean/Protocol.lean", "HttpLean/Client.lean", "HttpLean/Server.lean"],
+    strip_module_prefix = "lean",
+    deps = [":primitives", ":response", ":url"],
 )
 
 lean_assurance_test(
@@ -30,7 +50,7 @@ lean_assurance_test(
         "HttpLean.Protocol.advance",
         "HttpLean.Client.receive",
         "HttpLean.Client.sendUpload",
-        "HttpLean.Server.readBody.loop",
+        "HttpLean.Body.readBounded.loop",
     ],
     expected_opaque_constants = [],
     expected_implemented_by = {},
@@ -48,7 +68,7 @@ lean_library(
 
 lean_test(
     name = "http_test",
-    srcs = ["Test/Main.lean"],
+    srcs = ["Test/Main.lean", "Test/Primitives.lean"],
     strip_module_prefix = "lean",
     deps = [":http_lean"],
 )

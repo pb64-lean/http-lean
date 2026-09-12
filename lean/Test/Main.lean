@@ -1,4 +1,5 @@
 import HttpLean
+import Test.Primitives
 
 open HttpLean
 open Std.Async
@@ -265,6 +266,7 @@ private def absoluteDeadlineTests : IO Unit := do
   client.close
 
 def main : IO Unit := do
+  HttpLean.Test.primitives
   protocolTests
   redirectTests
   clientTests

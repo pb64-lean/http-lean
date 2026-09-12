@@ -154,6 +154,12 @@ private def parseAbsolute
 def parseInitial (input : String) : Except ParseError Uri := do
   parseAbsolute input true
 
+def parseOrigin (input : String) : Except ParseError Uri := do
+  if input.contains '#' then throw .invalidUri
+  let uri ← parseInitial input
+  unless uri.encodedPath.isEmpty && uri.encodedQuery.isNone do throw .invalidUri
+  return uri
+
 inductive ResolveError where
   | invalidLocation
   | parse (cause : ParseError)

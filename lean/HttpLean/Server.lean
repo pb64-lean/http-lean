@@ -1,4 +1,7 @@
 import HttpLean.Types
+import HttpLean.Body
+import HttpLean.Validation
+import HttpLean.Response
 import Lean.Data.Json
 
 namespace HttpLean.Server
@@ -25,18 +28,15 @@ def json [Lean.ToJson α] (status : Nat) (value : α) : Response :=
 
 /-- Read without appending an over-limit chunk. Cancellation is distinct from
 normal end-of-body, so a truncated JSON document cannot become valid by accident. -/
-partial def readBody (incoming : Incoming) (maximum : Nat) :
+def readBody (incoming : Incoming) (maximum : Nat) :
     ContextAsync (Except Response ByteArray) := do
-  let rec loop (bytes : ByteArray) : ContextAsync (Except Response ByteArray) := do
+  let receive : ContextAsync (Except Unit (Option ByteArray)) := do
     let chunk? ← Std.Http.Body.Stream.NextChunk.nextChunk incoming.body
-    if ← ContextAsync.isCancelled then return .error (text 408 "request cancelled")
-    match chunk? with
-    | none => pure (.ok bytes)
-    | some chunk =>
-        if bytes.size + chunk.data.size > maximum then
-          return .error (text 413 "request body too large")
-        loop (bytes ++ chunk.data)
-  loop ByteArray.empty
+    if ← ContextAsync.isCancelled then return .error ()
+    return .ok (chunk?.map (·.data))
+  return (← Body.readBounded receive maximum).mapError fun
+    | .receive _ => text 408 "request cancelled"
+    | .limit => text 413 "request body too large"
 
 def jsonBody [Lean.FromJson α] (incoming : Incoming) (maximum : Nat := 1024 * 1024) :
     ContextAsync (Except Response α) := do
@@ -133,18 +133,11 @@ private def incoming (request : Std.Http.Request Std.Http.Body.Stream) : Option 
   }
 
 def toStdResponse (response : Response) : Async (Std.Http.Response Std.Http.Body.Full) := do
-  let some status := Std.Http.Status.ofCode none response.status.toUInt16
-    | throw (IO.userError "invalid application response status")
-  if response.status > 599 || response.status < 200 then
-    throw (IO.userError "invalid application response status")
-  let mut headers := Std.Http.Headers.empty
-  for (name, value) in response.headers do
-    if #["content-length", "transfer-encoding", "connection", "upgrade"].contains name.toLower then
-      throw (IO.userError "application cannot override transport framing")
-    let some updated := headers.insert? name value
-      | throw (IO.userError "invalid application response header")
-    headers := updated
-  (Std.Http.Response.new.status status |>.headers headers).bytes response.body
+  let .ok head := HttpLean.responseHead response.status response.headers.toList
+    | throw (IO.userError "invalid application response head")
+  let .ok () := Validation.validateResponseBody response.status response.body.size
+    | throw (IO.userError "invalid application response body")
+  head.bytes response.body
 
 instance : Std.Http.Server.Handler Application where
   ResponseBody := Std.Http.Body.Full

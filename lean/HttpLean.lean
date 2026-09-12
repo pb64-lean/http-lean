@@ -1,4 +1,8 @@
 import HttpLean.Types
+import HttpLean.Validation
+import HttpLean.Encoding
+import HttpLean.Body
+import HttpLean.Response
 import HttpLean.Url
 import HttpLean.Protocol
 import HttpLean.Client

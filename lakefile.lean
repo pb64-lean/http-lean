@@ -11,6 +11,10 @@ lean_lib HttpLean where
   srcDir := "lean"
   roots := #[`HttpLean]
 
+lean_lib HttpLeanTests where
+  srcDir := "lean"
+  roots := #[`Test.Primitives]
+
 lean_exe http_test where
   srcDir := "lean"
   root := `Test.Main
