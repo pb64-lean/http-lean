@@ -51,6 +51,9 @@ private def protocolTests : IO Unit := do
   check ((← ok (decode #["HTTP/1.1 103 Early Hints\r\n\r\n".toUTF8 ++ wire 200 "x"])).1.status == 200) "informational response"
   check ((← ok (decode #["HTTP/1.1 204 No Content\r\n\r\n".toUTF8] 0)).1.body.isEmpty) "empty response budget"
   check ((← ok (decode #["HTTP/1.1 200 OK\r\nContent-Length: 99999\r\n\r\n".toUTF8] 0 "HEAD")).1.body.isEmpty) "HEAD representation length"
+  let lengthlessHead ← ok (decode #["HTTP/1.1 200 OK\r\n\r\n".toUTF8] 0 "HEAD")
+  check (lengthlessHead.1.body.isEmpty && lengthlessHead.2) "HEAD without Content-Length permits reuse"
+  check ((decode #[wire 200 "x"] 1 "HEAD").isError) "unsolicited bytes after HEAD"
   check (!(← ok (decode #["HTTP/1.1 200 OK\r\n\r\nclosing".toUTF8])).2) "EOF response not reusable"
   let uri ← ok <| Url.parseInitial "https://example.com/a%2Fb?x=+&x=%20"
   check (uri.requestTarget == "/a%2Fb?x=+&x=%20") "raw URI preservation"

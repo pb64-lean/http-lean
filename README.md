@@ -120,16 +120,15 @@ each client generation a coherent certificate/key pair.
 
 ## Development
 
-The integrated mTLS work depends on sibling changes not yet published as archives.
-Until their immutable pins are released, run the suite from a sibling checkout:
+Bazel uses Lean 4.35.0 and fetches the pinned public archives for `rules_lean`,
+`http2-lean`, and `tls13-lean`. Lake uses the same Lean release for the core.
+Run these checks from the repository root.
 
 ```sh
-bazel test //... --jobs=4 --lockfile_mode=update \
-  --override_module=http2-lean=../http2-lean \
-  --override_module=tls13-lean=../tls13-lean
-bazel build //... --jobs=4 --lockfile_mode=error \
-  --override_module=http2-lean=../http2-lean \
-  --override_module=tls13-lean=../tls13-lean
+bazel build //... --lockfile_mode=error
+bazel test //... --lockfile_mode=error
+(cd integration/downstream && bazel test //... --lockfile_mode=error)
+lake build
 lake build http_test
 lake exe http_test
 ```

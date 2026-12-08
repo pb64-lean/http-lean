@@ -43,18 +43,20 @@ structure Decoder where
   private chunks : Array ByteArray := #[]
   private bytes : Nat := 0
   private maximum : Nat
-  private isHead : Bool := false
 
 def Decoder.create (config : Config) (method : String) (maximum : Nat) : Decoder := {
   maximum
-  isHead := method == "HEAD"
   machine := {
     reader := { state := .needStartLine }
-    writer := { state := .closed }
+    writer := {
+      state := .closed
+      -- Extension methods use ordinary response framing. Std handles HEAD specially.
+      messageHead := { method := (Std.Http.Method.ofString? method).getD .get, version := .v11 }
+    }
     config := {
       maxMessages := 2
       maxHeaderBytes := config.maximumHeaderBytes
-      maxBodySize := if method == "HEAD" then 2 ^ 256 else max maximum 1
+      maxBodySize := max maximum 1
       enableKeepAlive := true
       agentName := none
     }
@@ -91,9 +93,6 @@ private partial def advance (decoder : Decoder) : Except Error Decoder := do
         if !head.status.isInformational then
           if decoder.head.isSome then throw .protocol
           decoder := { decoder with head := some head }
-          if decoder.isHead then
-            decoder := { decoder with machine := { decoder.machine with
-              reader := { decoder.machine.reader with state := .complete } } }
     | .failed .entityTooLarge => throw .responseTooLarge
     | .failed _ => throw .protocol
     | _ => pure ()

@@ -97,8 +97,7 @@ theorem redirectRequest_target (policy : RedirectPolicy) (request next : Request
   cases located : response.headers.get? "location" with
   | none => simp [redirectRequest, located] at success
   | some location =>
-    simp only [redirectRequest, located, bind, Except.bind, pure, Except.pure,
-      throw, throwThe] at success
+    simp only [redirectRequest, located, bind, Except.bind, throw, throwThe] at success
     split at success
     · contradiction
     · cases resolved : Url.resolveLocation current location with
@@ -112,7 +111,7 @@ theorem redirectRequest_safeMethod (policy : RedirectPolicy) (request next : Req
     (current : Url.Uri) (response : Response)
     (success : redirectRequest policy request current response = .ok next) :
     next.method = "GET" ∨ next.method = "HEAD" := by
-  simp only [redirectRequest, bind, Except.bind, pure, Except.pure, throw, throwThe,
+  simp only [redirectRequest, bind, Except.bind, throw, throwThe,
     Except.mapError] at success
   repeat first | contradiction | split at success
   all_goals first
@@ -128,7 +127,7 @@ theorem redirectRequest_crossOrigin (policy : RedirectPolicy) (request next : Re
     (different : origin current ≠ origin target)
     (success : redirectRequest policy request current response = .ok next) :
     next.headers = #[] ∧ next.body = ByteArray.empty := by
-  simp only [redirectRequest, located, resolved, bind, Except.bind, pure, Except.pure,
+  simp only [redirectRequest, located, resolved, bind, Except.bind,
     throw, throwThe, Except.mapError] at success
   split at success
   · contradiction
@@ -153,7 +152,7 @@ theorem redirectRequest_sameOrigin (maximum : Nat) (request next : Request)
     origin current = origin target := by
   by_cases same : origin current = origin target
   · exact same
-  · simp only [redirectRequest, located, resolved, bind, Except.bind, pure, Except.pure,
+  · simp only [redirectRequest, located, resolved, bind, Except.bind,
       throw, throwThe, Except.mapError] at success
     split at success
     · contradiction
