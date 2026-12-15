@@ -45,6 +45,9 @@ the existing H2/WS libraries retain those protocol owners.
 - A connection is exclusively checked out for one request. Only fully framed
   responses with no unsolicited trailing bytes can return it to the origin's
   idle pool. Close-delimited bodies and all errors retire their connection.
+  The pool checks `Connection.canReuse` on release and again at checkout.
+  This retires connections that received `close_notify` with the last bytes
+  of a response or whose TLS writer failed while idle.
 - Active and idle connection counts are bounded. Saturation returns `busy`
   immediately rather than introducing another hidden queue. Idle age is checked
   at checkout. `close` is idempotent, stops admission, closes idle connections,
@@ -72,6 +75,22 @@ under same-origin policy. The origin key includes scheme, lower-case host, and
 effective port. These proofs cover request construction. URI parsing and TLS
 authentication retain their own contracts. The core assurance target pins the
 theorem statements and checks their axiom closure.
+
+## HTTPS and TLS 1.3
+
+The client offers only `http/1.1` over ALPN. It accepts a server that omits
+ALPN and rejects any other selection. Before sending client credentials, the
+TLS engine checks the certificate chain and the URL host against a DNS or IP
+subjectAltName. Only valid DNS names go into SNI. Supply `trustAnchorsPEM` to
+select explicit roots or leave it unset to use `Http2.TrustAnchors.load`.
+
+The client offers AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305. Its first
+key shares include X25519MLKEM768, X25519 and P-256. The TLS session handles
+HelloRetryRequest and key updates. The HTTP/1.1 client rejects application
+data or `close_notify` received with the handshake before its first request.
+When a response needs EOF for framing,
+only an authenticated `close_notify` completes it. The transport delivers any
+final plaintext first and reports a bare TCP EOF as a protocol error.
 
 ## Deadline support boundary
 
@@ -110,13 +129,21 @@ adapter catches exceptions and invalid response headers/statuses as a redacted
 500. Incoming streaming bodies are consumed once.
 
 `Server.serve` delegates listener/connection ownership to Std's HTTP server.
-`Transport.serveTlsConnection` adapts an accepted socket after TLS, with a bounded
-one-chunk plaintext queue, retained reader task, cancellation context, and exact
-reader cleanup. Supply listener/admission ownership from the managed service
-layer. TLS identities and server client-auth policy are supplied directly by
-`tls13-lean`; fresh server handshake random/ephemeral values must be generated for
-every connection. Capturing one `IdentityStore.snapshot` before construction gives
-each client generation a coherent certificate/key pair.
+`Transport.serveTlsConnection` adapts an accepted socket after TLS. Its reader
+queues one plaintext chunk at a time, capped at `max 1 http.maximumRecvSize`.
+Cancelling the caller interrupts the handshake or aborts pending write
+acknowledgements and stops the reader. TLS reader and writer faults cancel the
+connection's handlers before the request stream closes. A failed reader also
+reports its error to the accepted-socket owner.
+
+The caller owns admission and supplies a fresh `Tls.Server.Config`
+per socket, including the typed signing key (e.g. `.ed25519 seed`), server
+random, ephemeral keys and any required signing entropy. Supply fresh
+`mlkemEntropy` to enable hybrid key exchange. The adapter sets ALPN to
+`http/1.1` and refreshes `clientAuth.now` for each handshake, preserving the
+caller's trust store, certificate requirements and cipher suites.
+Capturing one `IdentityStore.snapshot` before client construction gives each
+generation a coherent certificate/key pair.
 
 ## Development
 
@@ -135,8 +162,10 @@ lake exe http_test
 
 Network integration uses Python's independent HTTP server/OpenSSL TLS stack and
 short-lived generated Ed25519 test credentials. It covers verified HTTPS PUT,
-DELETE/reuse, native HTTP server JSON POST/HEAD/reuse, bounded stalled receives,
-and mutually authenticated client/server HTTPS. Unit tests exercise fragmented,
+DELETE/reuse, native HTTP server JSON POST/HEAD/reuse, and bounded stalled
+receives. Native TLS tests exercise mutual authentication, AES-GCM, hybrid key
+exchange, HelloRetryRequest, ALPN omission and rejection, coalesced shutdown,
+truncation and record authentication failures. Unit tests exercise fragmented,
 chunked, bodyless, HEAD, informational and malformed framing, cumulative limits,
 credential stripping, ownership/admission/close races, typed routes, middleware,
 and JSON boundaries. No live internet endpoint is required.

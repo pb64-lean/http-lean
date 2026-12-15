@@ -97,7 +97,7 @@ private structure Fake where
   closed : IO.Ref Nat
   sent : IO.Ref (Array ByteArray)
 
-private def fake (responses : Array ByteArray) : IO Fake := do
+private def fake (responses : Array ByteArray) (canReuse : Bool := true) : IO Fake := do
   let opened ← IO.mkRef 0
   let closed ← IO.mkRef 0
   let sent ← IO.mkRef #[]
@@ -113,6 +113,7 @@ private def fake (responses : Array ByteArray) : IO Fake := do
         pure (.ok ())
       recv := fun _ => do pure (.ok (← pending.modifyGet fun bytes => (bytes, none)))
       close := closed.modify (· + 1)
+      canReuse := pure canReuse
     }) }
 
 private def clientTests : IO Unit := do
@@ -125,6 +126,33 @@ private def clientTests : IO Unit := do
   client.close
   check ((← peer.closed.get) == 1) "exact idempotent close"
   check ((← client.send { url := "https://a.test/" }).isError) "closed admission"
+  let peer ← fake #[wire 200 "last", wire 200 "fresh"] (canReuse := false)
+  let client ← Client.createWith peer.connector
+  for body in ["last", "fresh"] do
+    let response ← ok (← client.send { url := "https://a.test/" })
+    check (response.body == body.toUTF8) "transport close preserves complete response"
+  check ((← peer.opened.get) == 2 && (← peer.closed.get) == 2 && (← peer.sent.get).size == 2)
+    "known closed connections must retire before another request"
+  client.close
+  let live ← IO.mkRef true
+  let peer ← fake #[wire 200 "first", wire 200 "fresh"]
+  let client ← Client.createWith (fun url deadline => do
+    let connection ← ok (← peer.connector url deadline)
+    if (← peer.opened.get) == 1 then return .ok { connection with canReuse := live.get }
+    check ((← peer.closed.get) == 1 && (← peer.sent.get).size == 1)
+      "idle failure retired before opening replacement"
+    -- The original three-argument constructor still defaults to reusable.
+    return .ok (Connection.mk connection.send connection.recv connection.close))
+    { maximumConnections := 1 }
+  let request : Request := { url := "https://a.test/" }
+  discard <| ok (← client.send request)
+  check ((← peer.closed.get) == 0) "live connection enters idle pool"
+  live.set false
+  check ((← ok (← client.send request)).body == "fresh".toUTF8) "fresh response after idle failure"
+  check ((← peer.opened.get) == 2 && (← peer.closed.get) == 1 && (← peer.sent.get).size == 2)
+    "checkout evicts failed idle connection before sending"
+  client.close
+  check ((← peer.closed.get) == 2) "each connection closed once after idle failure"
   let peer ← fake #[wire 302 "redirect" "Location: https://b.test/next\r\n", wire 200 "final"]
   let client ← Client.createWith peer.connector { redirects := .stripCrossOrigin 2 }
   check ((← ok (← client.send { url := "https://a.test/", headers := #[("Authorization", "secret"), ("X-Api-Key", "other-secret")] })).body == "final".toUTF8) "redirect collection excludes intermediate body"
@@ -266,6 +294,19 @@ private def absoluteDeadlineTests : IO Unit := do
   discard <| ok (← client.streamBefore request 1000 (fun chunk => body.modify (· ++ chunk)))
   check ((← connected.get) == 1 && (← body.get) == "ok".toUTF8) "deadline APIs share managed pool"
   check ((← deadlines.get) == #[120, 120]) "later caller deadline capped by client timeout"
+  client.close
+  let now ← IO.mkRef 100
+  let live ← IO.mkRef true
+  let peer ← fake #[wire 200 "first"]
+  let client ← Client.createWith (fun url deadline => do
+    let connection ← ok (← peer.connector url deadline)
+    return .ok { connection with canReuse := live.get, close := connection.close *> now.set 105 })
+    {} now.get
+  discard <| ok (← client.send request)
+  live.set false
+  check (match ← client.sendBefore request 105 with | .error .timeout => true | _ => false)
+    "deadline elapsed retiring an idle connection"
+  check ((← peer.opened.get) == 1 && (← peer.closed.get) == 1) "no replacement opened after deadline"
   client.close
 
 def main : IO Unit := do

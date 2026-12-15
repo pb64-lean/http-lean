@@ -9,6 +9,9 @@ structure Connection where
   send : ByteArray → Nat → IO (Except Error Unit)
   recv : Nat → IO (Except Error (Option ByteArray))
   close : IO Unit
+  /-- Checked on release and again on checkout in case the transport failed
+  while idle. Inspect local state only, without a new read. -/
+  canReuse : optParam (IO Bool) (pure true) := pure true
 
 abbrev Connector := Url.Uri → Nat → IO (Except Error Connection)
 
@@ -161,21 +164,34 @@ theorem redirectRequest_sameOrigin (maximum : Nat) (request next : Request)
 private def safeClose (connection : Connection) : IO Unit :=
   try connection.close catch _ => pure ()
 
+private def safeCanReuse (connection : Connection) : IO Bool :=
+  try connection.canReuse catch _ => pure false
+
 private def takeIdle (state : Std.Mutex State) (key : String) (now : Nat)
     (config : Config) : IO (Except Error (Option Connection)) := do
-  let result ← state.atomically do
+  let admitted ← state.atomically do
     let current ← get
-    if current.closed then return (.error Error.closed, #[])
-    if current.active >= config.maximumConnections then return (.error Error.busy, #[])
+    if current.closed then return Except.error Error.closed
+    if current.active >= config.maximumConnections then return Except.error Error.busy
     let (expired, live) := current.idle.partition fun idle => now - idle.since >= config.idleTimeoutMs
-    let chosen := live.find? fun idle => idle.origin == key
-    let idle := match live.findIdx? fun idle => idle.origin == key with
-      | some index => live.eraseIdxIfInBounds index
-      | none => live
-    set { current with active := current.active + 1, idle }
-    pure (.ok (chosen.map (·.connection)), expired)
-  for idle in result.2 do safeClose idle.connection
-  pure result.1
+    set { current with active := current.active + 1, idle := live }
+    return .ok (expired, live.size)
+  let (expired, count) ← match admitted with
+    | .error error => return .error error
+    | .ok entries => pure entries
+  for idle in expired do safeClose idle.connection
+  -- Keep a single admission while retiring stale candidates. Only inspect a
+  -- transport once we own it exclusively and have released the pool lock.
+  for _ in [:count] do
+    let candidate ← state.atomically do
+      let current ← get
+      let some i := current.idle.findIdx? (·.origin == key) | return none
+      set { current with idle := current.idle.eraseIdxIfInBounds i }
+      return current.idle[i]?.map (·.connection)
+    let some connection := candidate | break
+    if ← safeCanReuse connection then return .ok (some connection)
+    safeClose connection
+  return .ok none
 
 private def release (state : Std.Mutex State) (config : Config) (key : String)
     (connection : Option Connection) (reuse : Bool) (now : Nat) : IO Unit := do
@@ -256,6 +272,8 @@ private def oneHop (state : Std.Mutex State) (connector : Connector)
     let connection ← match idle? with
       | some connection => pure connection
       | none =>
+          -- Retiring an unusable idle connection can consume the budget.
+          if (← clock) >= deadline then return .error .timeout
           match ← connector url deadline with
           | .error error => return .error error
           | .ok connection =>
@@ -276,7 +294,7 @@ private def oneHop (state : Std.Mutex State) (connector : Connector)
     match result with
     | .error error => pure (.error error)
     | .ok (response, reuse, count) =>
-        reusable.set reuse
+        if reuse then reusable.set (← safeCanReuse connection)
         pure (.ok (response, count))
   catch _ => pure (.error .transport)
   finally
