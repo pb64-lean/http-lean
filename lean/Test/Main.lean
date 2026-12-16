@@ -40,6 +40,10 @@ private def decode (chunks : Array ByteArray) (maximum : Nat := 100)
 private def protocolTests : IO Unit := do
   let response ← ok <| decode #[wire 200 "hello"]
   check (response.1.body == "hello".toUTF8 && response.2) "fixed response/reuse"
+  for (options, reuse) in [("keep-alive", true), ("close, keep-alive", false),
+      ("keep-alive\r\nConnection: ClOsE", false)] do
+    let reply := s!"HTTP/1.0 200 OK\r\nContent-Length: 0\r\nConnection: {options}\r\n\r\n"
+    check ((← ok (decode #[reply.toUTF8])).2 == reuse) s!"HTTP/1.0 persistence for {options}"
   let fragmented := (wire 200 "binary").data.map fun byte => ByteArray.mk #[byte]
   check ((← ok (decode fragmented)).1.body == "binary".toUTF8) "fragmented response"
   check ((decode #[wire 200 "abcdef"] 5).isError) "declared body overflow"
@@ -83,6 +87,20 @@ private def protocolTests : IO Unit := do
   for value in #["a\r\nb", "a\r\n", "\ra", "a\n", "a\r", "\na"] do
     check ((Protocol.renderRequest {} { url := uri.absoluteUri, headers := #[("X", value)] } uri).isError)
       "raw header value injection denied"
+  let trace : Request := { url := uri.absoluteUri, method := "TRACE" }
+  check ((Protocol.renderRequest {} trace uri).isOk) "bodyless TRACE"
+  check (Protocol.renderRequest {} { trace with body := "x".toUTF8 } uri matches .error .invalidMethod)
+    "TRACE body rejected"
+  check (Protocol.renderHead {} trace uri 1 matches .error .invalidMethod) "TRACE upload rejected"
+  let render := fun headers => Protocol.renderRequest {} { url := uri.absoluteUri, headers } uri
+  let te := ("TE", "trailers")
+  let companion := ("Connection", "TE")
+  for headers in #[#[te], #[te, companion], #[("connection", "te"), ("Te", "Trailers")],
+      #[("te", "")], #[("TE", "gzip"), companion], #[("TE", "chunked"), companion],
+      #[te, te, companion], #[te, companion, companion]] do
+    check (render headers matches .error .unsupportedHeader) "outbound TE is unsupported"
+  for headers in #[#[companion], #[("Connection", "close")]] do
+    check (render headers matches .error .invalidHeader) "caller Connection header denied"
 
 private def largeChunkTest : IO Unit := do
   -- One chunk of 8 MiB + 1, delivered across 16 KiB reads.
@@ -117,6 +135,23 @@ private def largeChunkTest : IO Unit := do
     "configured response limit permits streaming one large chunk"
 
 private def redirectTests : IO Unit := do
+  -- RFC 3986 §5.4, omitting fragments from the HTTP target.
+  let base ← ok <| Url.parseInitial "http://a/b/c/d;p?q"
+  for (location, expected) in [
+      ("g", "/b/c/g"), ("./g", "/b/c/g"), ("g/", "/b/c/g/"), ("/g", "/g"),
+      ("?y", "/b/c/d;p?y"), ("g?y#s", "/b/c/g?y"), ("#s", "/b/c/d;p?q"),
+      (";x", "/b/c/;x"), ("", "/b/c/d;p?q"), (".", "/b/c/"), ("..", "/b/"),
+      ("../g", "/b/g"), ("../..", "/"), ("../../../g", "/g"), ("/../g", "/g"),
+      ("..g", "/b/c/..g"), ("./../g", "/b/g"), ("g/./h", "/b/c/g/h"),
+      ("g;x=1/../y", "/b/c/y"), ("g?y/../x", "/b/c/g?y/../x"), ("g#s/./x", "/b/c/g"),
+      ("x//.", "/b/c/x//"), ("x//b/..", "/b/c/x//"), ("%2e/%2E%2e", "/b/c/%2e/%2E%2e")] do
+    check ((← ok (Url.resolveLocation base location)).absoluteUri == "http://a" ++ expected)
+      s!"resolve Location {location}"
+  check ((← ok (Url.resolveLocation base "//g")).absoluteUri == "http://g") "empty authority path"
+  let raw ← ok <| Url.parseInitial "https://a.test/x/../path"
+  check (raw.requestTarget == "/x/../path" &&
+    (← ok (Url.resolveLocation raw "?q")).requestTarget == "/x/../path?q")
+    "initial and inherited paths retain their exact spelling"
   let current ← ok <| Url.parseInitial "https://a.test/start"
   let headers := #[("Authorization", "secret"), ("X-Custom-Credential", "secret"),
     ("Content-Type", "application/json")]
@@ -168,7 +203,32 @@ private def fake (responses : Array ByteArray) (canReuse : Bool := true) : IO Fa
       canReuse := pure canReuse
     }) }
 
+private def redirectPathTests : IO Unit := do
+  let base ← ok <| Url.parseInitial "https://a.test/start"
+  for (location, expected) in [
+      ("//a.test/x/../next", "/next"), ("/a//.", "/a//"), ("/a//b/..", "/a//"),
+      ("https://a.test/x/../a//.?q#f", "/a//?q")] do
+    check ((← ok (Url.resolveLocation base location)).requestTarget == expected)
+      s!"resolved path for {location}"
+    let peer ← fake #[wire 302 "" s!"Location: {location}\r\n", wire 200 "done"]
+    let client ← Client.createWith peer.connector { redirects := .sameOrigin 1 }
+    let result ← client.send { url := base.absoluteUri }
+    client.close
+    let sent ← peer.sent.get
+    check ((← ok result).status == 200 && sent.size == 2 &&
+      (String.fromUTF8! sent[1]!).startsWith s!"GET {expected} HTTP/1.1\r\n")
+      s!"redirect request line for {location}"
+
 private def clientTests : IO Unit := do
+  for coding in ["unknown, chunked", "gzip, chunked", "unknown\r\nTransfer-Encoding: chunked"] do
+    let reply := s!"HTTP/1.1 200 OK\r\nTransfer-Encoding: {coding}\r\n\r\n2\r\n42\r\n0\r\n\r\n"
+    let peer ← fake #[reply.toUTF8]
+    let client ← Client.createWith peer.connector
+    let called ← IO.mkRef false
+    let result ← client.stream { url := "http://a.test/" } fun _ => called.set true
+    check ((result matches .error .protocol) && !(← called.get) && (← peer.closed.get) == 1)
+      "unsupported response transfer coding retires connection before sink"
+    client.close
   let peer ← fake #[wire 200 "one", wire 200 "two"]
   let client ← Client.createWith peer.connector
   check ((← ok (← client.send { url := "https://a.test/" })).body == "one".toUTF8) "first response"
@@ -331,6 +391,22 @@ private def uploadTests : IO Unit := do
   client.close
 
 private def serverTests : IO Unit := do
+  let calls ← IO.mkRef 0
+  let app : Server.Application := {
+    handle := fun _ => do
+      calls.modify (· + 1)
+      pure (Server.text 200 "ok")
+  }
+  let trace := Std.Http.Request.trace (.parse! "/")
+  for (builder, body, expected) in [
+      (trace, "", 200), (trace.header! "Content-Length" "0", "", 200),
+      (trace, "x", 400), (trace.header! "Content-Length" "1", "", 400),
+      (trace.header! "Transfer-Encoding" "chunked", "", 400),
+      (trace.header! "Transfer-Encoding" "unknown, chunked", "", 400)] do
+    let stream ← (Std.Http.Body.fromBytes body.toUTF8).block
+    let response ← (ContextAsync.run (Std.Http.Server.Handler.onRequest app (builder.body stream))).block
+    check (response.line.status.toCode.toNat == expected) s!"TRACE status for {builder.line}"
+  check ((← calls.get) == 2) "only bodyless TRACE requests reach the application"
   let router : Server.Router := { routes := #[
     Server.route "GET" Server.Path.root (fun _ _ => pure (Server.text 200 "ready")),
     Server.route "GET" ((Server.Path.literal "items").append Server.Path.nat)
@@ -439,6 +515,7 @@ def main : IO Unit := do
   protocolTests
   largeChunkTest
   redirectTests
+  redirectPathTests
   clientTests
   poolClockTests
   uploadTests

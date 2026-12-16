@@ -25,7 +25,7 @@ inductive Error where
   | invalidUrl | invalidMethod | invalidHeader | invalidConfig
   | requestTooLarge | responseTooLarge | protocol | transport | timeout
   | closed | busy | redirectDenied | redirectLimit | sinkFailed
-  | sourceFailed | lengthMismatch | unsupported
+  | sourceFailed | lengthMismatch | unsupported | unsupportedHeader
   deriving BEq, Repr, Inhabited
 
 instance : ToString Error := ⟨fun error => reprStr error⟩

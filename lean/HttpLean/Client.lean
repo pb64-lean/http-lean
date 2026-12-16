@@ -12,8 +12,8 @@ structure Connection where
   /-- Checked on release and again on checkout in case the transport failed
   while idle. Inspect local state only, without a new read. -/
   canReuse : optParam (IO Bool) (pure true) := pure true
-  /-- Exclusive checkout, before any new request bytes. A transport may need
-  to finish a pending control record under this request's absolute deadline.
+  /-- Exclusive checkout, before any new request bytes. Check for idle input
+  or finish a pending control record under this request's absolute deadline.
   A failed check retires the idle connection without submitting a request. -/
   prepareReuse : optParam (Nat → IO Bool) (fun _ => pure true) := fun _ => pure true
 
@@ -171,7 +171,7 @@ private def safeClose (connection : Connection) : BaseIO Unit :=
 private def safeCanReuse (connection : Connection) : IO Bool :=
   try connection.canReuse catch _ => pure false
 
-private def admit (state : Std.Mutex State) (config : Config) (now : Nat) :
+private def admitRequest (state : Std.Mutex State) (config : Config) (now : Nat) :
     BaseIO (Except Error (Array Idle × Nat)) :=
   state.atomically do
     let current ← get
@@ -271,7 +271,7 @@ private def oneHop (state : Std.Mutex State) (connector : Connector)
   let key := origin url
   let owned ← IO.mkRef (none : Option Connection)
   let idleSince? ← IO.mkRef (none : Option Nat)
-  let (expired, count) ← match ← admit state config now with
+  let (expired, count) ← match ← admitRequest state config now with
     | .error error => return .error error
     | .ok entries => pure entries
   try

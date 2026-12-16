@@ -6,25 +6,42 @@ namespace HttpLean.Protocol
 
 open Std.Http.Protocol.H1
 
+/-- Std handles chunk framing. No other transfer coding can be decoded
+before handing bytes to the application or response sink. -/
+def supportedTransferEncoding (headers : Std.Http.Headers) : Bool :=
+  match headers.getAll? .transferEncoding with
+  | none => true
+  | some #[value] => value.is "chunked"
+  | some _ => false
+
 /-- Token methods except CONNECT are supported. Tunnels/upgrades stay in the
 existing HTTP/2 and WebSocket libraries, which own those protocol transitions. -/
 def renderHead (config : Config) (request : Request) (url : Url.Uri) (bodyLength : Nat) :
     Except Error ByteArray := do
-  if !Validation.token request.method || request.method == "CONNECT" then
+  if !Validation.token request.method || request.method == "CONNECT" ||
+      (request.method == "TRACE" && bodyLength != 0) then
     throw .invalidMethod
   if bodyLength > config.maximumRequestBytes then throw .requestTooLarge
   unless Url.validRequestTarget url.requestTarget do throw .invalidUrl
   let mut lines := ""
   let mut size := 0
+  let mut hasConnection := false
   for (name, value) in request.headers do
     -- Validate the exact wire strings before Std trims any boundary whitespace.
-    if !Validation.token name || !Validation.headerValue value ||
-        (Std.Http.Header.Value.ofString? value).isNone then throw .invalidHeader
-    if #["host", "content-length", "transfer-encoding", "connection", "upgrade", "expect", "trailer", "proxy-authorization"].contains name.toLower then
-      throw .invalidHeader
+    if !Validation.token name || !Validation.headerValue value then throw .invalidHeader
+    if (Std.Http.Header.Value.ofString? value).isNone then throw .invalidHeader
+    match name.toLower with
+    -- Std discards trailers, so the client cannot advertise support for them.
+    | "te" => throw .unsupportedHeader
+    -- Report unsupported TE even when its Connection option appears first.
+    | "connection" => hasConnection := true
+    | "host" | "content-length" | "transfer-encoding" | "upgrade" | "expect" | "trailer"
+    | "proxy-authorization" => throw .invalidHeader
+    | _ => pure ()
     size := size + name.toUTF8.size + value.toUTF8.size + 4
     if size > config.maximumHeaderBytes then throw .invalidHeader
     lines := lines ++ name ++ ": " ++ value ++ "\r\n"
+  if hasConnection then throw .invalidHeader
   let headers := "Host: " ++ url.authority ++ "\r\nContent-Length: " ++ toString bodyLength ++
     "\r\n" ++ lines ++ "\r\n"
   if headers.toUTF8.size > config.maximumHeaderBytes then throw .invalidHeader
@@ -92,6 +109,7 @@ private partial def advance (decoder : Decoder) : Except Error Decoder := do
   for event in step.events do
     match event with
     | .endHeaders head =>
+        unless supportedTransferEncoding head.headers do throw .protocol
         if head.status.toCode == 101 then throw .protocol
         if head.status.isInformational then
           informational := true
@@ -128,9 +146,13 @@ def Decoder.completed? (decoder : Decoder) : Except Error (Option (Response × B
   unless decoder.machine.isReaderComplete || decoder.machine.isReaderClosed do return none
   let some head := decoder.head | return none
   if decoder.machine.reader.input.remainingBytes != 0 then throw .protocol
+  -- Std's HTTP/1.0 keep-alive check looks for keep-alive alone. A close
+  -- option in any Connection field takes precedence (RFC 9112 §9.3).
+  let close := (head.headers.getAll? .connection).any fun values =>
+    values.any fun value => (Std.Http.Header.Connection.parse value).any (·.shouldClose)
   pure <| some ({
     status := head.status.toCode.toNat
     headers := head.headers.toArray.map fun (name, value) => (toString name, toString value)
-  }, decoder.machine.keepAlive && !decoder.machine.reader.noMoreInput)
+  }, decoder.machine.keepAlive && !close && !decoder.machine.reader.noMoreInput)
 
 end HttpLean.Protocol

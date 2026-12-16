@@ -73,6 +73,17 @@ private def longTargets : IO Unit := do
   check ((Protocol.renderRequest {} { url := exact.absoluteUri } exact).isOk) "exact target budget"
   check (!(Url.parseInitial (exact.absoluteUri ++ "x")).isOk) "combined path and query limit"
   check (!(Url.resolveLocation exact "?x").isOk) "combined redirect target limit"
+  let slashes := "/bucket/" ++ String.ofList (List.replicate 1024 '/')
+  let .ok bucket := Url.parseInitial (origin ++ slashes)
+    | throw (IO.userError "1,024-slash object key")
+  let .ok bytes := Protocol.renderRequest {} { url := bucket.absoluteUri } bucket
+    | throw (IO.userError "1,026-segment request target")
+  check ((String.fromUTF8? bytes).any (·.startsWith ("GET " ++ slashes ++ " HTTP/1.1\r\n")))
+    "1,024-slash key retains every empty segment"
+  check (Url.resolveLocation uri slashes == .ok bucket) "1,026-segment redirect target"
+  let overflow := slashes ++ "/"
+  check (!(Url.parseInitial (origin ++ overflow)).isOk && !Url.validRequestTarget overflow &&
+    !(Url.resolveLocation uri overflow).isOk) "1,027 segments exceed the shared path limit"
 
 private def bodies : IO Unit := do
   let chunks ← IO.mkRef ([.ok (some "ab".toUTF8), .ok (some ByteArray.empty),

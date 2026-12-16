@@ -84,6 +84,8 @@ end Uri
 private def maximumTargetBytes := 8192
 
 private def uriConfig : Std.Http.URI.Config := {
+  -- One bucket segment plus up to 1,025 key segments (1,024 slashes).
+  maxPathSegments := 1026
   maxSegmentLength := maximumTargetBytes
   maxTotalPathLength := maximumTargetBytes
   maxQueryLength := maximumTargetBytes
@@ -145,11 +147,19 @@ private def decodedPath? (path : Std.Http.URI.Path) : Option String := do
   let body := String.intercalate "/" segments.toList
   pure <| if path.absolute then "/" ++ body else body
 
+/-- RFC 3986 §5.2.4 replaces a final `/.` or `/..` with a slash. Keep that
+empty segment even if the previous segment is itself empty. Std already
+preserves ordinary empty segments and compares dots before percent decoding. -/
+private def removeDotSegments (path : Std.Http.URI.Path) : String :=
+  match path.segments.back?.map toString with
+  | some "." | some ".." => toString (path.normalize.append "")
+  | _ => toString path.normalize
+
 private def parseAbsolute
     (input : String)
-    (strictSchemeSpelling : Bool) :
+    (initial : Bool) :
     Except ParseError Uri := do
-  let (scheme, schemePrefix) ← parsedScheme input strictSchemeSpelling
+  let (scheme, schemePrefix) ← parsedScheme input initial
   let parsed ← match parseFully? (Std.Http.URI.Parser.parseURI uriConfig) input with
     | some uri => pure uri
     | none => throw .invalidUri
@@ -171,7 +181,8 @@ private def parseAbsolute
     encodedQuery
   }
   if uri.requestTarget.utf8ByteSize > maximumTargetBytes then throw .invalidUri
-  pure uri
+  if initial then return uri
+  pure { uri with encodedPath := removeDotSegments parsed.path }
 
 /-- Parse an exact lower-case `http://` or `https://` initial URI. -/
 def parseInitial (input : String) : Except ParseError Uri := do
@@ -226,13 +237,7 @@ private def normalizeAbsolutePath (path : String) : Option String := do
   let parsed ← parseFully? (Std.Http.URI.Parser.parsePath uriConfig true true) path
   if !parsed.absolute then none else
   let _ ← decodedPath? parsed
-  let normalized := toString parsed.normalize
-  let preserveTrailing := path.endsWith "/" || path.endsWith "/." ||
-    path.endsWith "/.."
-  if preserveTrailing && !normalized.endsWith "/" then
-    some (normalized ++ "/")
-  else
-    some normalized
+  some (removeDotSegments parsed)
 
 private def mergeRelativePath (base relative : String) : Option String :=
   let base := if base.isEmpty then "/" else base

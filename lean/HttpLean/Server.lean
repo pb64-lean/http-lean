@@ -1,6 +1,5 @@
-import HttpLean.Types
+import HttpLean.Protocol
 import HttpLean.Body
-import HttpLean.Validation
 import HttpLean.Response
 import Lean.Data.Json
 
@@ -155,17 +154,30 @@ private def incoming (request : Std.Http.Request Std.Http.Body.Stream) : Option 
 
 def toStdResponse (response : Response) : Async (Std.Http.Response Std.Http.Body.Full) := do
   let .ok head := HttpLean.responseHead response.status response.headers.toList
+      { headers := { singletons := ["content-type"] } }
     | throw (IO.userError "invalid application response head")
   let .ok () := Validation.validateResponseBody response.status response.body.size
     | throw (IO.userError "invalid application response body")
-  head.bytes response.body
+  if head.line.headers.contains .contentType then head.fromBytes response.body
+  else head.bytes response.body
 
 instance : Std.Http.Server.Handler Application where
   ResponseBody := Std.Http.Body.Full
   onRequest app request := do
-    let response ← match incoming request with
-      | none => pure (text 400 "invalid request target")
-      | some request => recover app.handle request
+    let isTrace := request.line.method == .trace
+    if !isTrace && !Protocol.supportedTransferEncoding request.line.headers then
+      return ← toStdResponse (text 501 "unsupported transfer coding")
+    let some req := incoming request | return ← toStdResponse (text 400 "invalid request target")
+    if isTrace then
+      -- RFC 9110 §9.3.8. Reject framed content before waiting for any bytes,
+      -- then enforce the same rule on the stream supplied to the adapter.
+      let invalid := text 400 "TRACE body not allowed"
+      let some (.fixed 0) := Std.Http.Protocol.H1.Message.Head.getSize (dir := .receiving)
+          request.line true
+        | return ← toStdResponse invalid
+      if let .error error ← readBody req 0 then
+        return ← toStdResponse (if error.status == 413 then invalid else error)
+    let response ← recover app.handle req
     try toStdResponse response catch _ => toStdResponse (text 500 "internal server error")
 
 /-- The standard server retains ownership of listeners, connections and handlers.

@@ -42,6 +42,10 @@ private def application (requests : Std.Mutex Nat) : HttpLean.Server.Application
       match ← HttpLean.Server.readBody incoming (8 * 1024 * 1024) with
       | .ok bytes => pure { status := 200, body := bytes }
       | .error response => pure response
+    else if incoming.path == #["custom"] then
+      pure { status := 200, headers := #[("Content-Type", "image/png")] }
+    else if incoming.path == #["duplicate"] then
+      pure { status := 200, headers := #[("Content-Type", "image/png"), ("content-type", "text/plain")] }
     else pure (HttpLean.Server.text 200 "loopback")
 }
 
@@ -56,19 +60,94 @@ private def plain : IO Unit := do
     ContextAsync.run (Std.Http.Server.serveConnection socket (application requests) {})
   let client ← HttpLean.Transport.create
   let url := s!"http://127.0.0.1:{portOf address}"
+  let types := fun (response : HttpLean.Response) =>
+    HttpLean.Validation.values response.headers.toList "content-type"
   try
-    check ((← requireOk (← client.send { url := url ++ "/" })).body == "loopback".toUTF8) "plain GET"
-    check ((← requireOk (← client.send {
+    let text ← requireOk (← client.send { url := url ++ "/" })
+    check (text.body == "loopback".toUTF8) "plain GET"
+    check (types text == ["text/plain; charset=utf-8"]) "single text Content-Type"
+    let json ← requireOk (← client.send {
       url := url ++ "/json", method := "POST"
       headers := #[("content-type", "application/json")], body := "41".toUTF8
-    })).body == "42".toUTF8) "plain JSON POST/reuse"
+    })
+    check (json.body == "42".toUTF8) "plain JSON POST/reuse"
+    check (types json == ["application/json"]) "single JSON Content-Type"
+    let custom ← requireOk (← client.send { url := url ++ "/custom" })
+    check (types custom == ["image/png"]) "single custom Content-Type"
+    let duplicate ← requireOk (← client.send { url := url ++ "/duplicate" })
+    check (duplicate.status == 500 && types duplicate == ["text/plain; charset=utf-8"])
+      "duplicate application Content-Type rejected"
     check ((← requireOk (← client.send { url := url ++ "/", method := "HEAD" })).body.isEmpty) "plain HEAD"
     let maximum := ByteArray.mk (Array.replicate (8 * 1024 * 1024) 42)
     let response ← requireOk (← client.send { url := url ++ "/bytes", method := "PUT", body := maximum })
     check (response.body == maximum) "maximum configured plaintext body"
+    check (types response == ["application/octet-stream"]) "binary Content-Type default"
   finally client.close
   (Async.ofAsyncTask server).block
-  check ((← requests.atomically get) == 4) "all requests shared accepted connection"
+  check ((← requests.atomically get) == 6) "all requests shared accepted connection"
+
+private def plainReuseRace : IO Unit := do
+  let listener ← TCP.Socket.Server.mk
+  listener.bind (loopback 0)
+  listener.listen 1
+  let socket ← TCP.Socket.Client.mk
+  (socket.connect (← listener.getSockName)).block
+  let peer ← (within listener.acceptSelector "readiness race peer").block
+  let reuse ← HttpLean.Transport.TestSupport.pollPlainReuse socket fun ready => do
+    -- The poll finished with an idle socket. Force the callback to win
+    -- before cancelRecv takes the lock, without relying on a timed write.
+    check (!(← IO.hasFinished ready)) "expected a pending readiness watch"
+    (peer.send "x".toUTF8).block
+    check ((← waitForTask ready "racing readiness callback") matches some (.ok true))
+      "expected readability before cancellation"
+  check (!reuse) "reused a socket that became readable during cancellation"
+  let byte ← (within (socket.recvSelector 1) "unconsumed idle byte").block
+  check (byte == some "x".toUTF8) "readiness watch consumed input"
+
+private def plainIdle : IO Unit := do
+  let listener ← TCP.Socket.Server.mk
+  listener.bind (loopback 0)
+  listener.listen 1
+  let base := s!"http://127.0.0.1:{portOf (← listener.getSockName)}"
+  let client ← HttpLean.Transport.create { client := { timeoutMs := 3000 } }
+  let exchange := fun (path body : String) => do
+    let request : Request := { url := base ++ path }
+    let .ok uri := Url.parseInitial request.url | throw (IO.userError "bad loopback URI")
+    let expected ← requireOk (Protocol.renderRequest {} request uri)
+    let server ← Async.toIO do
+      let socket ← within listener.acceptSelector "fresh TCP connection"
+      socket.noDelay
+      let mut bytes := ByteArray.empty
+      while bytes.size < expected.size do
+        let some chunk ← within (socket.recvSelector 16384) "plain request"
+          | throw (IO.userError "incomplete plain request")
+        bytes := bytes ++ chunk
+      check (bytes == expected) s!"expected {path} on a fresh socket"
+      socket.send s!"HTTP/1.1 200 OK\r\nContent-Length: {body.utf8ByteSize}\r\n\r\n{body}".toUTF8
+      return socket
+    let result ← client.send request
+    let socket ← (Async.ofAsyncTask server).block
+    check ((← requireOk result).body == body.toUTF8) s!"unexpected plain response to {path}"
+    return socket
+  let expectRetired := fun (socket : TCP.Socket.Client) => do
+    -- A client that closes with unread data can reset the connection.
+    -- Keep the native error type so we can distinguish reset from timeout.
+    let read ← Async.toIO (socket.recv? 1)
+    match ← waitForTask read "idle TCP retirement" with
+    | .ok none | .error (.resourceVanished ..) => pure ()
+    | .ok (some _) => throw (IO.userError "request sent on a stale socket")
+    | .error error => throw error
+  try
+    -- A has returned its connection to the pool. Finish the idle write
+    -- before starting B, so the fake response cannot be part of A's read.
+    let idle ← exchange "/a" "first"
+    (idle.send "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nfake".toUTF8).block
+    let second ← exchange "/b" "second"
+    expectRetired idle
+    second.shutdown.block
+    discard <| exchange "/c" "after EOF"
+    expectRetired second
+  finally client.close
 
 private def deadline (root : Option String) : IO Unit := do
   let listener ← TCP.Socket.Server.mk
@@ -433,6 +512,16 @@ private def requestBodyFaults (root : String) (serverConfig : IO _root_.Tls.Serv
   let head := "POST /json HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
   let fixed := "Content-Length: 3\r\n\r\n41"
   let chunked := "Transfer-Encoding: chunked\r\n\r\n2\r\n41\r\n"
+  for (coding, status, calls) in [("unknown, chunked", 501, 0), ("ChUnKeD", 200, 1)] do
+    let requests ← Std.Mutex.new 0
+    let (address, server) ← startTlsPeer fun socket =>
+      ContextAsync.run <| Std.Http.Server.serveConnection socket (application requests) { maxRequests := 1 }
+    let socket ← TCP.Socket.Client.mk
+    (socket.connect address).block
+    (socket.send (head ++ s!"Transfer-Encoding: {coding}\r\n\r\n2\r\n41\r\n0\r\n\r\n").toUTF8).block
+    expectStatus (within (socket.recvSelector 16384) "transfer coding response").block status
+    IO.ofExcept (← waitForTask server "transfer coding response")
+    check ((← requests.atomically get) == calls) s!"handler count for {coding}"
   for secure in [false, true] do
     for (payload, finish, status) in [
         (fixed, true, 400), (fixed, false, 408), (chunked ++ "ZZ\r\n", false, 400),
@@ -781,6 +870,8 @@ def main (args : List String) : IO Unit := do
   | ["external", url, root] => external url root
   | [root, serverDer, serverKey, clientDer, clientKey] =>
       plain
+      plainReuseRace
+      plainIdle
       deadline none
       tls root serverDer serverKey clientDer clientKey
       IO.println "HTTP native loopback, deadline, and mutual TLS passed"

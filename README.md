@@ -11,8 +11,9 @@ implementations are reused from `Std.Http`, `http2-lean`, and `tls13-lean`.
 | `//:http_lean` | `HttpLean` | Validated requests, bounded decoder, managed pooling, redirect policy, typed routing, JSON, middleware |
 | `//:transport` | `HttpLean.Transport` | TCP/verified HTTPS, optional client identity, accepted-socket TLS server adapter |
 
-The core has no dependencies outside Lean/Std. Bazel owns release builds; Lake
-builds/tests the transport-independent core and supplies its editor model.
+The core has no dependencies outside Lean/Std. Bazel owns release builds and
+native transport linkage. Lake builds and tests the core by default and can
+also typecheck the transport for editor use.
 
 ```lean
 import HttpLean.Transport
@@ -31,13 +32,17 @@ start until the sink returns. It returns metadata with an empty body. A failed
 sink or protocol can leave partial sink effects; use a temporary destination and
 publish only after success when atomic application effects are required.
 
-Requests support arbitrary HTTP token methods except CONNECT. `Client.send` uses
+Requests support arbitrary HTTP token methods except CONNECT. TRACE requires
+an empty body, including for uploads. `Client.send` uses
 bounded replayable byte arrays. `Client.upload` instead streams a single-use
 `UploadBody` with an exact declared length and bounded response sink; early EOF,
 extra bytes, empty chunks and producer exceptions fail explicitly. Uploads never
 follow redirects. The encoder checks raw method tokens, header names and
-values before serialization. The transport generates Host and Content-Length. User
-framing, Upgrade, Expect and proxy authorization headers are rejected. This is
+values before serialization. The transport generates Host and Content-Length.
+The client rejects caller-supplied framing, Connection, Upgrade, Expect and
+proxy authorization headers. Outbound `TE` fields, including `TE: trailers`,
+return `Error.unsupportedHeader` because Std discards response trailers.
+Both client and server accept only `chunked` as a transfer coding. This is
 not an HTTP/2 client, proxy, tunnel, cookie jar, decompressor or WebSocket client;
 the existing H2/WS libraries retain those protocol owners.
 
@@ -48,9 +53,11 @@ the existing H2/WS libraries retain those protocol owners.
   idle pool. Close-delimited bodies and all errors retire their connection.
   The pool checks `Connection.canReuse` on release and again at checkout.
   On checkout, `Connection.prepareReuse` also checks the exclusively owned
-  transport under the new request's absolute deadline. TLS completes partial
-  records and checks for idle data. Unsolicited plaintext, peer closure and
-  writer failures retire the connection before any new request is sent.
+  transport under the new request's absolute deadline. Plain TCP polls without
+  consuming bytes and permits reuse only if cancellation wins the race with
+  the readiness callback. TLS completes partial records and checks for idle
+  data. Unsolicited plaintext, peer closure and writer failures retire the
+  connection before any new request is sent.
 - Active and idle connection counts are bounded. Saturation returns `busy`
   immediately rather than introducing another hidden queue. Idle age is checked
   at checkout. `close` is idempotent, stops admission, closes idle connections,
@@ -65,11 +72,14 @@ the existing H2/WS libraries retain those protocol owners.
 - Redirects are disabled by default. `sameOrigin` stays on the canonical origin;
   `stripCrossOrigin` drops **all** caller headers across origins. HTTPS downgrade,
   userinfo, ambiguous Location, unsafe replay and cross-origin body replay are
-  denied. 303 explicitly becomes a bodyless GET except for HEAD. Redirect loops
-  exhaust finite fuel. Client identities forbid cross-origin redirect policy.
+  denied. Redirect resolution removes literal dot segments per RFC 3986 while
+  preserving significant empty segments. 303 explicitly becomes a bodyless GET
+  except for HEAD. Redirect loops exhaust finite fuel. Client identities forbid
+  cross-origin redirect policy.
 - Paths and queries in outbound URLs preserve their raw percent/form encoding.
   The encoded path and optional query share an 8,192-byte request-target limit,
-  including separators. A single object key can use the available path budget.
+  including separators. The 1,026-segment path limit accommodates a bucket and
+  an object key containing 1,024 slashes, including consecutive slashes.
   Server request targets use Std's structured serialization and may change
   the original spelling. Avoid using them as raw-wire signing inputs.
 
@@ -132,10 +142,15 @@ JSON syntax, and `FromJson` validation. `Server.readBody` rejects incomplete or
 malformed framing (400), timeouts and cancellation (408), and oversized
 bodies (413) before JSON decoding. Std owns the wire response for framing
 errors. Media type and schema failures return 415 and 422 respectively.
-Error bodies omit parser diagnostics. `Server.json` uses `ToJson`.
+Error bodies omit parser diagnostics. `Server.json` uses `ToJson`. Application
+responses retain a single supplied Content-Type and default to
+`application/octet-stream` when omitted. Duplicate Content-Type fields fail
+response validation.
 Middleware wraps handlers outer-to-inner in array order. The default application
 adapter catches exceptions and invalid response headers/statuses as a redacted
-500. Incoming streaming bodies are consumed once.
+500. For TRACE requests, it returns 400 before calling the handler if the
+body is nonempty, Content-Length is nonzero or Transfer-Encoding is present.
+Incoming streaming bodies are consumed once.
 
 `Server.serve` delegates listener/connection ownership to Std's HTTP server.
 `Transport.serveTlsConnection` adapts an accepted socket after TLS. Its reader
@@ -162,11 +177,11 @@ generation a coherent certificate/key pair.
 Bazel uses the patched `lean4_upstream_std_http` toolchain from
 [`rules_lean@1113dfd`](https://github.com/pb64-lean/rules_lean/tree/1113dfd84f3931edfe359710dc3bd3f4749d6307)
 with [`http2-lean@c8d79e6`](https://github.com/pb64-lean/http2-lean/tree/c8d79e622a55e3fdcb30cdd6bff5a264872befb5)
-and [`tls13-lean@a7077f0`](https://github.com/pb64-lean/tls13-lean/tree/a7077f0071de8abedc724d968f60d0c770a4b227).
+and [`tls13-lean@025ec49`](https://github.com/pb64-lean/tls13-lean/tree/025ec49c68e3a6ef5f1745d3e3e52258b44a54c7).
 The [root module](MODULE.bazel) and [downstream example](integration/downstream/MODULE.bazel)
 pin the archive hashes and declare all three Nix patch inputs.
 
-Use the same patched Lean 4.35.0 for the core-only Lake build. The release
+Use the same patched Lean 4.35.0 for Lake builds. The release
 number in `lean-toolchain` alone does not select the Std.Http fixes for
 request-stream errors, duplex handling and fragmented chunk metadata.
 Run these checks from the repository root.
@@ -180,6 +195,12 @@ lake build
 lake build http_test
 lake exe http_test
 ```
+
+To typecheck the optional transport with Lake, run
+`lake -R -K transport=true build HttpLeanTransport`. Use
+`lake -R -K transport=true update` to regenerate the [manifest](lake-manifest.json)
+with both transport pins. Lake caches configuration options, so use
+`lake -R build` to switch back to the core.
 
 Network integration uses Python's independent HTTP server/OpenSSL TLS stack and
 short-lived generated Ed25519 test credentials. It covers verified HTTPS PUT,

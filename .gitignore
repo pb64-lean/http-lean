@@ -3,6 +3,5 @@ bazel-*
 .bazelrc.user
 .bazelrc.local
 result
-lake-manifest.json
 *.olean
 *.ilean

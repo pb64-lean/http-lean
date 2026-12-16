@@ -71,9 +71,28 @@ def sendInChunks (write : ByteArray → IO Unit) (bytes : ByteArray) (deadline :
     if (← clock) >= deadline then return .error .timeout
   pure (.ok ())
 
+private def pollPlainReuse (socket : TCP.Socket.Client)
+    (cancel : Task (Option (Except IO.Error Bool)) → IO Unit) : IO Bool := Async.block do
+  -- Keep only the task. Cancelling a pending watch drops libuv's reference
+  -- to the promise, which settles the task to none once the last owner lets go.
+  let ready := (← socket.native.waitReadable).result?
+  try Async.sleep 0
+  finally cancel ready
+  -- A callback can win right up to cancelRecv acquiring the libuv lock.
+  -- Any callback result (data, EOF or error) retires the idle socket.
+  return (← Async.ofTask ready).isNone
+
+/-- Let a loopback peer trigger readiness at the start of cancellation. -/
+def TestSupport.pollPlainReuse (socket : TCP.Socket.Client)
+    (beforeCancel : Task (Option (Except IO.Error Bool)) → IO Unit) : IO Bool :=
+  HttpLean.Transport.pollPlainReuse socket fun ready => do
+    try beforeCancel ready
+    finally socket.native.cancelRecv
+
 private def plainConnection (socket : TCP.Socket.Client) : HttpLean.Connection := {
   send := fun bytes deadline => sendInChunks (fun chunk => (socket.send chunk).block) bytes deadline
   recv := fun deadline => (receiveSocket socket deadline).block
+  prepareReuse := fun _ => pollPlainReuse socket fun _ => socket.native.cancelRecv
   -- No retained background task. Consuming this closure releases its sole
   -- source-level socket owner and lets the native external finalizer close it.
   close := pure ()
