@@ -12,6 +12,10 @@ structure Connection where
   /-- Checked on release and again on checkout in case the transport failed
   while idle. Inspect local state only, without a new read. -/
   canReuse : optParam (IO Bool) (pure true) := pure true
+  /-- Exclusive checkout, before any new request bytes. A transport may need
+  to finish a pending control record under this request's absolute deadline.
+  A failed check retires the idle connection without submitting a request. -/
+  prepareReuse : optParam (Nat → IO Bool) (fun _ => pure true) := fun _ => pure true
 
 abbrev Connector := Url.Uri → Nat → IO (Except Error Connection)
 
@@ -161,74 +165,75 @@ theorem redirectRequest_sameOrigin (maximum : Nat) (request next : Request)
     · contradiction
     · simp [redirectTo, same, throw, throwThe, bind, Except.bind] at success
 
-private def safeClose (connection : Connection) : IO Unit :=
-  try connection.close catch _ => pure ()
+private def safeClose (connection : Connection) : BaseIO Unit :=
+  discard connection.close.toBaseIO
 
 private def safeCanReuse (connection : Connection) : IO Bool :=
   try connection.canReuse catch _ => pure false
 
-private def takeIdle (state : Std.Mutex State) (key : String) (now : Nat)
-    (config : Config) : IO (Except Error (Option Connection)) := do
-  let admitted ← state.atomically do
+private def admit (state : Std.Mutex State) (config : Config) (now : Nat) :
+    BaseIO (Except Error (Array Idle × Nat)) :=
+  state.atomically do
     let current ← get
     if current.closed then return Except.error Error.closed
     if current.active >= config.maximumConnections then return Except.error Error.busy
     let (expired, live) := current.idle.partition fun idle => now - idle.since >= config.idleTimeoutMs
     set { current with active := current.active + 1, idle := live }
     return .ok (expired, live.size)
-  let (expired, count) ← match admitted with
-    | .error error => return .error error
-    | .ok entries => pure entries
-  for idle in expired do safeClose idle.connection
-  -- Keep a single admission while retiring stale candidates. Only inspect a
-  -- transport once we own it exclusively and have released the pool lock.
+
+private def takeIdle (state : Std.Mutex State) (key : String) (count deadline : Nat)
+    (clock : IO Nat) (owned : IO.Ref (Option Connection)) : IO Unit := do
   for _ in [:count] do
+    if (← clock) >= deadline then break
     let candidate ← state.atomically do
       let current ← get
       let some i := current.idle.findIdx? (·.origin == key) | return none
       set { current with idle := current.idle.eraseIdxIfInBounds i }
       return current.idle[i]?.map (·.connection)
     let some connection := candidate | break
-    if ← safeCanReuse connection then return .ok (some connection)
+    -- The admission's finalizer owns the candidate before any fallible check.
+    owned.set (some connection)
+    if (← safeCanReuse connection) && (← clock) < deadline then
+      let ready ← try connection.prepareReuse deadline catch _ => pure false
+      if ready then return
     safeClose connection
-  return .ok none
+    owned.set none
 
 private def release (state : Std.Mutex State) (config : Config) (key : String)
-    (connection : Option Connection) (reuse : Bool) (now : Nat) : IO Unit := do
-  let close? ← state.atomically do
-    let current ← get
-    match connection with
-    | some connection =>
-        if reuse && !current.closed && current.idle.size < config.maximumIdleConnections then
-          set { current with
-            active := current.active - 1
-            idle := current.idle.push { origin := key, connection, since := now }
-          }
-          pure none
-        else
-          -- Keep the admission count until exact transport retirement completes.
-          pure (some connection)
-    | none =>
-        set { current with active := current.active - 1 }
-        pure none
-  if let some connection := close? then
+    (connection? : Option Connection) (idleSince? : Option Nat) : BaseIO Unit := do
+  if let some connection := connection? then
+    if let some since := idleSince? then
+      let pooled ← state.atomically do
+        let current ← get
+        if current.closed || current.idle.size >= config.maximumIdleConnections then return false
+        set { current with
+          active := current.active - 1
+          idle := current.idle.push { origin := key, connection, since }
+        }
+        return true
+      if pooled then return
+    -- Keep the admission count until exact transport retirement completes.
     safeClose connection
-    state.atomically do modify fun current => { current with active := current.active - 1 }
+  state.atomically do modify fun current => { current with active := current.active - 1 }
 
 private partial def receive (connection : Connection) (decoder : Protocol.Decoder)
-    (deadline : Nat) (sink : BodySink) (redirects : Bool) (count : Nat) :
+    (deadline : Nat) (clock : IO Nat) (sink : BodySink) (redirects : Bool) (count : Nat) :
     IO (Except Error (Response × Bool × Nat)) := do
   let (chunks, decoder) := decoder.takeChunks
   let mut count := count
   for chunk in chunks do
     count := count + chunk.size
     if !(redirects && (decoder.status?.map redirectStatus).getD false) then
+      if (← clock) >= deadline then return .error .timeout
       try sink chunk catch _ => return .error .sinkFailed
   match decoder.completed? with
   | .error error => return .error error
   | .ok (some (response, reuse)) => return .ok (response, reuse, count)
   | .ok none => pure ()
-  match ← connection.recv deadline with
+  if (← clock) >= deadline then return .error .timeout
+  let incoming ← connection.recv deadline
+  if (← clock) >= deadline then return .error .timeout
+  match incoming with
   | .error error => pure (.error error)
   | .ok bytes? =>
       let decoded : Except Error Protocol.Decoder := match bytes? with
@@ -236,7 +241,7 @@ private partial def receive (connection : Connection) (decoder : Protocol.Decode
         | none => decoder.finish
       match decoded with
       | .error error => pure (.error error)
-      | .ok decoder => receive connection decoder deadline sink redirects count
+      | .ok decoder => receive connection decoder deadline clock sink redirects count
 
 private partial def sendUpload (connection : Connection) (body : UploadBody)
     (remaining deadline : Nat) (clock : IO Nat) : IO (Except Error Unit) := do
@@ -263,13 +268,16 @@ private def oneHop (state : Std.Mutex State) (connector : Connector)
     | .ok bytes => pure bytes
   let now ← clock
   if now >= deadline then return .error .timeout
-  let idle? ← match ← takeIdle state (origin url) now config with
+  let key := origin url
+  let owned ← IO.mkRef (none : Option Connection)
+  let idleSince? ← IO.mkRef (none : Option Nat)
+  let (expired, count) ← match ← admit state config now with
     | .error error => return .error error
-    | .ok idle? => pure idle?
-  let connection? ← IO.mkRef idle?
-  let reusable ← IO.mkRef false
+    | .ok entries => pure entries
   try
-    let connection ← match idle? with
+    for idle in expired do safeClose idle.connection
+    takeIdle state key count deadline clock owned
+    let connection ← match ← owned.get with
       | some connection => pure connection
       | none =>
           -- Retiring an unusable idle connection can consume the budget.
@@ -277,7 +285,7 @@ private def oneHop (state : Std.Mutex State) (connector : Connector)
           match ← connector url deadline with
           | .error error => return .error error
           | .ok connection =>
-              connection?.set (some connection)
+              owned.set (some connection)
               pure connection
     if (← clock) >= deadline then return .error .timeout
     match ← connection.send bytes deadline with
@@ -289,16 +297,19 @@ private def oneHop (state : Std.Mutex State) (connector : Connector)
       | .ok () => pure ()
     if (← clock) >= deadline then return .error .timeout
     let result ← receive connection (Protocol.Decoder.create config request.method remaining)
-      deadline sink (config.redirects != .disabled) 0
+      deadline clock sink (config.redirects != .disabled) 0
     if (← clock) >= deadline then return .error .timeout
     match result with
     | .error error => pure (.error error)
     | .ok (response, reuse, count) =>
-        if reuse then reusable.set (← safeCanReuse connection)
+        -- A missing timestamp prevents pooling but preserves the complete response.
+        if reuse then
+          if ← safeCanReuse connection then
+            idleSince?.set (← clock.toBaseIO).toOption
         pure (.ok (response, count))
   catch _ => pure (.error .transport)
   finally
-    release state config (origin url) (← connection?.get) (← reusable.get) (← clock)
+    release state config key (← owned.get) (← idleSince?.get)
 
 private def sendLoop (state : Std.Mutex State) (connector : Connector)
     (config : Config) (clock : IO Nat) (request : Request) (deadline remaining : Nat)

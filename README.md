@@ -35,7 +35,8 @@ Requests support arbitrary HTTP token methods except CONNECT. `Client.send` uses
 bounded replayable byte arrays. `Client.upload` instead streams a single-use
 `UploadBody` with an exact declared length and bounded response sink; early EOF,
 extra bytes, empty chunks and producer exceptions fail explicitly. Uploads never
-follow redirects. The transport generates Host and Content-Length. User
+follow redirects. The encoder checks raw method tokens, header names and
+values before serialization. The transport generates Host and Content-Length. User
 framing, Upgrade, Expect and proxy authorization headers are rejected. This is
 not an HTTP/2 client, proxy, tunnel, cookie jar, decompressor or WebSocket client;
 the existing H2/WS libraries retain those protocol owners.
@@ -46,8 +47,10 @@ the existing H2/WS libraries retain those protocol owners.
   responses with no unsolicited trailing bytes can return it to the origin's
   idle pool. Close-delimited bodies and all errors retire their connection.
   The pool checks `Connection.canReuse` on release and again at checkout.
-  This retires connections that received `close_notify` with the last bytes
-  of a response or whose TLS writer failed while idle.
+  On checkout, `Connection.prepareReuse` also checks the exclusively owned
+  transport under the new request's absolute deadline. TLS completes partial
+  records and checks for idle data. Unsolicited plaintext, peer closure and
+  writer failures retire the connection before any new request is sent.
 - Active and idle connection counts are bounded. Saturation returns `busy`
   immediately rather than introducing another hidden queue. Idle age is checked
   at checkout. `close` is idempotent, stops admission, closes idle connections,
@@ -56,15 +59,19 @@ the existing H2/WS libraries retain those protocol owners.
   A failed send/read can already have caused a server-side effect.
 - Header, request, and response bounds are explicit. Response bytes count
   cumulatively across redirects, including discarded redirect bodies. Zero
-  response allowance permits bodyless responses.
+  response allowance permits bodyless responses. `maximumResponseBytes`
+  defaults to 8 MiB. Raising it also allows larger HTTP chunks up to the
+  remaining budget. `Client.stream` delivers partial chunks as data arrives.
 - Redirects are disabled by default. `sameOrigin` stays on the canonical origin;
   `stripCrossOrigin` drops **all** caller headers across origins. HTTPS downgrade,
   userinfo, ambiguous Location, unsafe replay and cross-origin body replay are
   denied. 303 explicitly becomes a bodyless GET except for HEAD. Redirect loops
   exhaust finite fuel. Client identities forbid cross-origin redirect policy.
 - Paths and queries in outbound URLs preserve their raw percent/form encoding.
-  Server request targets are Std's structured serialization, **not** a raw-wire
-  signing input.
+  The encoded path and optional query share an 8,192-byte request-target limit,
+  including separators. A single object key can use the available path budget.
+  Server request targets use Std's structured serialization and may change
+  the original spelling. Avoid using them as raw-wire signing inputs.
 
 The redirect constructor has kernel-checked contracts:
 `Client.redirectRequest_target` identifies the resolved Location target;
@@ -101,19 +108,18 @@ owners carry one operation deadline across attempts; an expired deadline opens
 no connection. Minimal injected clients may explicitly return `unsupported`.
 
 Native sends are split into acknowledged slices of at most 16 KiB, checking the
-same deadline between slices. TLS writer residency therefore stays bounded
+same deadline between slices. The TLS writer also checks it at submission
+and acknowledgement. TLS writer residency therefore stays bounded
 independently of the configured body limit, including a maximum-size request
 plus HTTP headers and TLS record overhead. Accepted TLS servers slice writes too.
 
 One monotonic deadline covers admission, opening, sends, receives, sink callbacks,
-and redirects. Receive selectors and TLS handshake receive waits are actively
-timed. Timer handles are retained and joined; no background timeout loser keeps
-running application work. The pinned native Lean runtime does **not** provide
-hard cancellation of every DNS/connect/send operation, and a user sink can block.
-Those operations remain owned and are awaited; overdue results become `timeout`
-before another effect starts. Thus `timeoutMs` is a cooperative operation budget,
-not a hard bound on wall-clock return or shutdown. TLS writer retirement inherits
-the documented native in-flight-send limitations of `http2-lean`.
+and redirects. The client checks it after each receive and before each sink
+callback, including multiple chunks from one read. DNS, TCP connects, native
+writes and user callbacks can outlive a cooperative deadline. The TLS session
+bounds its wait for a write acknowledgement and for writer shutdown, but a
+submitted OS write can still finish later. Callers must allow time for cleanup
+and treat an expired request as potentially submitted.
 
 ## Application layer
 
@@ -122,8 +128,11 @@ the documented native in-flight-send limitations of `http2-lean`.
 path. A router distinguishes 404 from 405 and produces an Allow header.
 
 `Server.jsonBody` enforces an application byte limit, JSON content type, UTF-8,
-JSON syntax, and `FromJson` validation. It returns a response boundary (415, 413,
-400, or 422) without exposing parser diagnostics. `Server.json` uses `ToJson`.
+JSON syntax, and `FromJson` validation. `Server.readBody` rejects incomplete or
+malformed framing (400), timeouts and cancellation (408), and oversized
+bodies (413) before JSON decoding. Std owns the wire response for framing
+errors. Media type and schema failures return 415 and 422 respectively.
+Error bodies omit parser diagnostics. `Server.json` uses `ToJson`.
 Middleware wraps handlers outer-to-inner in array order. The default application
 adapter catches exceptions and invalid response headers/statuses as a redacted
 500. Incoming streaming bodies are consumed once.
@@ -134,7 +143,10 @@ queues one plaintext chunk at a time, capped at `max 1 http.maximumRecvSize`.
 Cancelling the caller interrupts the handshake or aborts pending write
 acknowledgements and stops the reader. TLS reader and writer faults cancel the
 connection's handlers before the request stream closes. A failed reader also
-reports its error to the accepted-socket owner.
+reports its error to the accepted-socket owner. Each connection has an
+independent cancellation context and a shutdown watcher joined on exit.
+Locally generated fatal alerts get a bounded drain opportunity. Peer fatal
+alerts suppress replies.
 
 The caller owns admission and supplies a fresh `Tls.Server.Config`
 per socket, including the typed signing key (e.g. `.ed25519 seed`), server
@@ -147,14 +159,23 @@ generation a coherent certificate/key pair.
 
 ## Development
 
-Bazel uses Lean 4.35.0 and fetches the pinned public archives for `rules_lean`,
-`http2-lean`, and `tls13-lean`. Lake uses the same Lean release for the core.
+Bazel uses the patched `lean4_upstream_std_http` toolchain from
+[`rules_lean@1113dfd`](https://github.com/pb64-lean/rules_lean/tree/1113dfd84f3931edfe359710dc3bd3f4749d6307)
+with [`http2-lean@c8d79e6`](https://github.com/pb64-lean/http2-lean/tree/c8d79e622a55e3fdcb30cdd6bff5a264872befb5)
+and [`tls13-lean@a7077f0`](https://github.com/pb64-lean/tls13-lean/tree/a7077f0071de8abedc724d968f60d0c770a4b227).
+The [root module](MODULE.bazel) and [downstream example](integration/downstream/MODULE.bazel)
+pin the archive hashes and declare all three Nix patch inputs.
+
+Use the same patched Lean 4.35.0 for the core-only Lake build. The release
+number in `lean-toolchain` alone does not select the Std.Http fixes for
+request-stream errors, duplex handling and fragmented chunk metadata.
 Run these checks from the repository root.
 
 ```sh
 bazel build //... --lockfile_mode=error
-bazel test //... --lockfile_mode=error
-(cd integration/downstream && bazel test //... --lockfile_mode=error)
+bazel test //... --lockfile_mode=error --nocache_test_results --jobs=6
+(cd integration/downstream && bazel test //... --lockfile_mode=error --nocache_test_results --jobs=6)
+export PATH="$(bazel info output_base)/external/rules_lean++lean+lean4_toolchain/bin:$PATH"
 lake build
 lake build http_test
 lake exe http_test

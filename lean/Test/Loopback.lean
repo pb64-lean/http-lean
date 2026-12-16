@@ -141,13 +141,53 @@ private def expectTlsRejection (config : HttpLean.Transport.Config)
 
 private def lastResponse := "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nlast".toUTF8
 
-private def awaitClientClose (socket : TCP.Socket.Client) : Async Unit := do
-  while (← within (socket.recvSelector 16384) "TLS client shutdown").isSome do pure ()
+private def closeNotify : ByteArray := ⟨#[1, 0]⟩
+private def badRecordMac : ByteArray := ⟨#[2, 20]⟩
+private def unexpectedMessage : ByteArray := ⟨#[2, 10]⟩
 
-/-- A valid-looking response or a bare close_notify accompanying Finished must
-prevent adoption before any HTTP request is sent. -/
+-- Wait for FIN as well as any records so a second reply cannot go unnoticed.
+private def readShutdown (socket : TCP.Socket.Client) : Async ByteArray := do
+  let mut bytes := ByteArray.empty
+  while let some chunk ← within (socket.recvSelector 16384) "TLS shutdown" do
+    bytes := bytes ++ chunk
+    check (bytes.size <= 16384) "unexpected TLS output during shutdown"
+  return bytes
+
+private def checkAlert (keys? : Option _root_.Tls.Record.TrafficKeys)
+    (bytes expected : ByteArray) : IO Unit := do
+  let some keys := keys? | throw (IO.userError "missing TLS read keys")
+  let some (record, rest) ← IO.ofExcept (_root_.Tls.Record.decodeStep bytes)
+    | throw (IO.userError s!"missing TLS alert {expected.data}")
+  let (_, plain) ← IO.ofExcept (_root_.Tls.Record.«open» keys record)
+  check (rest.isEmpty && plain.contentType == .alert && plain.fragment == expected)
+    s!"expected a single TLS alert {expected.data}"
+
+private inductive EarlyRecord where
+  | close | response | splitHeader | padded | stalled
+  deriving BEq
+
+-- Fill the remainder of the first 16 KiB read or leave only two bytes
+-- of the next header. Neither prefix can yield application plaintext.
+private def earlyRecord (keys? : Option _root_.Tls.Record.TrafficKeys)
+    (kind : EarlyRecord) (preceding : ByteArray) : IO (ByteArray × ByteArray) := do
+  let some keys := keys? | throw (IO.userError "missing TLS write keys")
+  let fake := "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nfake".toUTF8
+  let (_, wire) ← if kind == .close then IO.ofExcept (_root_.Tls.Record.«seal» keys .alert closeNotify)
+    else IO.ofExcept (_root_.Tls.Record.«seal» keys .applicationData fake
+      (if kind == .padded then 16384 - fake.size else 0))
+  if kind == .padded then check (wire.size == 16406) "expected padded 16,406-byte record"
+  let split := match kind with
+    | .splitHeader | .stalled => 2
+    | .padded => 16384 - preceding.size
+    | _ => wire.size
+  check (split > 0 && split <= wire.size) "TLS record split point"
+  let rest := if kind == .stalled then ByteArray.empty else wire.extract split wire.size
+  return (preceding ++ wire.extract 0 split, rest)
+
+/-- Withhold the suffix until the client has sent Finished. The only
+subsequent client record must be the expected alert, never a request. -/
 private def unsolicited (socket : TCP.Socket.Client) (tls : _root_.Tls.Server.Config)
-    (earlyClose : Bool) : Async Unit := do
+    (kind : EarlyRecord) : Async Unit := do
   let mut state := _root_.Tls.Server.start { tls with alpnProtocols := [] }
   repeat
     let some bytes ← within (socket.recvSelector 16384) "ClientHello"
@@ -157,13 +197,22 @@ private def unsolicited (socket : TCP.Socket.Client) (tls : _root_.Tls.Server.Co
     if state.phase == .waitingClientFinished then
       check (state.groupSelected == some .x25519mlkem768) "missing hybrid TLS negotiation"
       check state.peerServerName.isNone "IP literal sent as SNI"
-      let some keys := state.writeKeys? | throw (IO.userError "missing application keys")
-      let (_, extra) ← if earlyClose then IO.ofExcept (_root_.Tls.Record.«seal» keys .alert ⟨#[1, 0]⟩)
-        else IO.ofExcept (_root_.Tls.Record.«seal» keys .applicationData lastResponse)
-      socket.send (output.wireBytes ++ extra)
+      let (first, rest) ← earlyRecord state.writeKeys? kind output.wireBytes
+      socket.send first
+      let some finished ← within (socket.recvSelector 16384) "client Finished"
+        | throw (IO.userError "missing client Finished")
+      unless rest.isEmpty do socket.send rest
+      let mut received := finished ++ (← readShutdown socket)
+      while !state.connected do
+        let some (_, tail) ← IO.ofExcept (_root_.Tls.Record.decodeStep received)
+          | throw (IO.userError "truncated client Finished")
+        let flight ← IO.ofExcept (_root_.Tls.Server.feed state (received.extract 0 (received.size - tail.size)))
+        state := flight.state
+        received := tail
+      checkAlert state.readKeys? received
+        (if kind == .close || kind == .stalled then closeNotify else unexpectedMessage)
       break
     unless output.wireBytes.isEmpty do socket.send output.wireBytes
-  awaitClientClose socket
 
 private def loopbackGet (address : Std.Net.SocketAddress) : IO ByteArray := do
   let url := tlsUrl address
@@ -189,28 +238,68 @@ private def receiveGet (socket : TCP.Socket.Client) (tls : _root_.Tls.Server.Con
 /-- Keep TCP open after the coalesced response and alert, so the client
 must act on the authenticated close without waiting for a FIN. -/
 private def replyAndClose (socket : TCP.Socket.Client) (tls : _root_.Tls.Server.Config)
-    (clean : Bool) : Async Unit := do
+    (clean : Bool) (response : ByteArray := lastResponse) : Async Unit := do
   let state ← receiveGet socket { tls with alpnProtocols := [] }
-  let reply ← IO.ofExcept (_root_.Tls.Server.sealApplication state lastResponse)
+  let reply ← IO.ofExcept (_root_.Tls.Server.sealApplication state response)
   if clean then
     let alert ← IO.ofExcept (_root_.Tls.Server.closeNotify reply.state)
     socket.send (reply.wireBytes ++ alert.wireBytes)
+    checkAlert state.readKeys? (← readShutdown socket) closeNotify
   else
     socket.send reply.wireBytes
     socket.shutdown
-  awaitClientClose socket
+    check (← readShutdown socket).isEmpty "unexpected reply to truncated TLS"
+
+/-- A partial record after a complete HTTP response belongs to no request.
+Wait until that response has been released to the pool before completing it.
+The original peer must see only an alert, the fresh peer exactly one GET. -/
+private def unsolicitedIdle (config : HttpLean.Transport.Config)
+    (serverConfig : IO _root_.Tls.Server.Config) (kind : EarlyRecord) : IO Unit := do
+  let first ← IO.mkRef true
+  let released ← IO.Promise.new
+  let count := if kind == .stalled then 1 else 2
+  let (address, server) ← startTlsPeer (count := count) fun socket => do
+    if ← first.modifyGet (fun b => (b, false)) then
+      let state ← receiveGet socket (← serverConfig)
+      let out ← IO.ofExcept (_root_.Tls.Server.sealApplication state lastResponse)
+      let (bytes, rest) ← earlyRecord out.state.writeKeys? kind out.wireBytes
+      socket.send bytes
+      discard <| Async.ofTask released.result?
+      unless rest.isEmpty do socket.send rest
+      checkAlert state.readKeys? (← readShutdown socket)
+        (if kind == .stalled then closeNotify else unexpectedMessage)
+    else replyAndClose socket (← serverConfig) true
+  let client ← HttpLean.Transport.create config
+  let request : Request := { url := tlsUrl address }
+  try
+    check ((← requireOk (← client.send request)).body == "last".toUTF8) "lost first response"
+    released.resolve ()
+    if kind == .stalled then
+      let result ← client.sendBefore request ((← IO.monoMsNow) + 300)
+      check (match result with | .error .timeout => true | _ => false) "idle record deadline"
+    else
+      check ((← requireOk (← client.send request)).body == "last".toUTF8) "adopted idle TLS data"
+  finally
+    released.resolve ()
+    client.close
+    (Async.ofAsyncTask server).block
 
 private def tlsClosure (root : String) (serverConfig : IO _root_.Tls.Server.Config) : IO Unit := do
   let config : HttpLean.Transport.Config := { trustAnchorsPEM := some root, client := { timeoutMs := 3000 } }
-  for earlyClose in [true, false] do
+  for kind in [EarlyRecord.close, .response, .splitHeader, .padded, .stalled] do
     let (address, server) ← startTlsPeer fun socket => do
-      unsolicited socket (← serverConfig) earlyClose
+      unsolicited socket (← serverConfig) kind
     let .ok uri := Url.parseInitial (tlsUrl address) | throw (IO.userError "bad loopback URI")
-    let result ← HttpLean.Transport.connector config uri ((← IO.monoMsNow) + 3000)
+    let timeout := if kind == .stalled then 500 else 3000
+    let result ← HttpLean.Transport.connector config uri ((← IO.monoMsNow) + timeout)
     if let .ok conn := result then conn.close
     (Async.ofAsyncTask server).block
-    check (match result with | .error .protocol => true | _ => false)
-      "adopted unsolicited HTTP response or early TLS close"
+    let expected := if kind == .stalled then HttpLean.Error.timeout else .protocol
+    check (match result with | .error e => e == expected | _ => false)
+      "unexpected TLS handoff result"
+
+  for kind in [EarlyRecord.splitHeader, .padded, .stalled] do
+    unsolicitedIdle config serverConfig kind
 
   -- The response is independently reusable at the HTTP layer. Both requests
   -- can complete only if the managed pool establishes a second TLS connection.
@@ -244,18 +333,38 @@ private def tlsClosure (root : String) (serverConfig : IO _root_.Tls.Server.Conf
       finally conn.close
     finally (Async.ofAsyncTask server).block
 
-  -- A damaged record after the handshake is a protocol fault, even if the
-  -- socket is still open and the TLS writer can send an alert.
-  let (address, server) ← startTlsPeer fun socket => do
-    let state ← receiveGet socket (← serverConfig)
-    let out ← IO.ofExcept (_root_.Tls.Server.sealApplication state "bad".toUTF8)
-    let i := out.wireBytes.size - 1
-    socket.send (out.wireBytes.set! i (out.wireBytes[i]! ^^^ 1))
-    awaitClientClose socket
-  let client ← HttpLean.Transport.create config
-  let response ← try client.send { url := tlsUrl address } finally client.close
-  (Async.ofAsyncTask server).block
-  check (match response with | .error .protocol => true | _ => false) "expected TLS authentication failure"
+  -- Exercise EOF framing through the managed decoder and pool. A bare FIN
+  -- cannot authenticate the end of a close-delimited response.
+  for clean in [true, false] do
+    let (address, server) ← startTlsPeer fun socket => do
+      replyAndClose socket (← serverConfig) clean "HTTP/1.1 200 OK\r\n\r\nlast".toUTF8
+    let client ← HttpLean.Transport.create config
+    let response ← try client.send { url := tlsUrl address } finally client.close
+    (Async.ofAsyncTask server).block
+    if clean then
+      check ((← requireOk response).body == "last".toUTF8) "close-delimited HTTPS response"
+    else
+      check (match response with | .error .protocol => true | _ => false)
+        "accepted unauthenticated close-delimited HTTPS response"
+
+  -- A damaged record requires a bad_record_mac alert. A peer fatal alert
+  -- forbids any reply, including a subsequent close_notify.
+  for peerFatal in [false, true] do
+    let (address, server) ← startTlsPeer fun socket => do
+      let state ← receiveGet socket (← serverConfig)
+      if peerFatal then
+        let fatal ← IO.ofExcept (_root_.Tls.Server.sealFatalAlert state 80)
+        socket.send fatal.wireBytes
+        check (← readShutdown socket).isEmpty "client replied to peer fatal alert"
+      else
+        let out ← IO.ofExcept (_root_.Tls.Server.sealApplication state "bad".toUTF8)
+        let i := out.wireBytes.size - 1
+        socket.send (out.wireBytes.set! i (out.wireBytes[i]! ^^^ 1))
+        checkAlert state.readKeys? (← readShutdown socket) badRecordMac
+    let client ← HttpLean.Transport.create config
+    let response ← try client.send { url := tlsUrl address } finally client.close
+    (Async.ofAsyncTask server).block
+    check (match response with | .error .protocol => true | _ => false) "expected TLS failure"
 
 private def serverShutdown (root : String) (serverConfig : IO _root_.Tls.Server.Config) : IO Unit := do
   let requests ← Std.Mutex.new 0
@@ -310,8 +419,68 @@ private def serverShutdown (root : String) (serverConfig : IO _root_.Tls.Server.
     release.resolve ()
     client.close.block
 
+private def expectStatus (recv : IO (Option ByteArray)) (status : Nat) : IO Unit := do
+  let expected := s!"HTTP/1.1 {status} ".toUTF8
+  let mut bytes := ByteArray.empty
+  while bytes.size < expected.size do
+    let some chunk ← recv | throw (IO.userError s!"EOF before HTTP {status}")
+    bytes := bytes ++ chunk
+  check (bytes.extract 0 expected.size == expected) s!"expected HTTP {status}, got {String.fromUTF8? bytes}"
+
+/-- The prefix is valid JSON in every case. Check the handler's result
+independently of the error response sent by Std's connection driver. -/
+private def requestBodyFaults (root : String) (serverConfig : IO _root_.Tls.Server.Config) : IO Unit := do
+  let head := "POST /json HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+  let fixed := "Content-Length: 3\r\n\r\n41"
+  let chunked := "Transfer-Encoding: chunked\r\n\r\n2\r\n41\r\n"
+  for secure in [false, true] do
+    for (payload, finish, status) in [
+        (fixed, true, 400), (fixed, false, 408), (chunked ++ "ZZ\r\n", false, 400),
+        (chunked ++ "2\r\n23\r\n0\r\n\r\n", false, 413)] do
+      let result ← IO.Promise.new
+      let app : HttpLean.Server.Application := {
+        handle := fun incoming => do
+          let response ← match ← HttpLean.Server.jsonBody (α := Nat) incoming with
+            | .ok number => pure (HttpLean.Server.json 200 number)
+            | .error response => pure response
+          result.resolve response.status
+          pure response
+      }
+      let http : Std.Http.Config := { maxBodySize := 3, lingeringTimeout := 250 }
+      let (address, server) ← startTlsPeer fun socket => do
+        if secure then
+          ContextAsync.run <| HttpLean.Transport.serveTlsConnection socket (← serverConfig) app http
+        else ContextAsync.run <| Std.Http.Server.serveConnection socket app http
+      let request := (head ++ payload).toUTF8
+      if secure then
+        let client ← tlsClient root address
+        try
+          (client.session.sendAcknowledged request).block
+          if finish then client.session.closeNotify
+          let deadline := (← IO.monoMsNow) + 3000
+          let recv := (client.session.recvApp (deadlineMs := some deadline)).block
+          expectStatus recv status
+          if finish then
+            -- Drain any remaining HTTP error bytes and require the server's
+            -- authenticated reciprocal close_notify.
+            while (← recv).isSome do pure ()
+            check (← client.session.peerClosed) "missing server close_notify"
+        finally client.close.block
+      else
+        let socket ← TCP.Socket.Client.mk
+        (socket.connect address).block
+        (socket.send request).block
+        if finish then socket.shutdown.block
+        expectStatus (within (socket.recvSelector 16384) "HTTP rejection").block status
+      let actual ← waitForTask result.result? "JSON handler rejection"
+      check (actual == some status) s!"expected body error {status}, handler returned {actual}"
+      IO.ofExcept (← waitForTask server "request body rejection")
+
+private inductive RequestFault where
+  | eof | badMac | peerFatal
+
 private def truncatedRequest (root : String) (serverConfig : IO _root_.Tls.Server.Config)
-    (badMac : Bool) : IO Unit := do
+    (fault : RequestFault) : IO Unit := do
   let parent ← Std.CancellationContext.new
   let started ← IO.Promise.new
   let finished ← IO.Promise.new
@@ -338,18 +507,30 @@ private def truncatedRequest (root : String) (serverConfig : IO _root_.Tls.Serve
     while (← body.getKnownSize.block) != some (.fixed 1) || !(← body.hasInterest.block) do
       if (← IO.monoMsNow) >= deadline then throw (IO.userError "JSON prefix never consumed")
       IO.sleep 1
-    if badMac then
-      let record ← IO.ofExcept (_root_.Tls.Client.sealApplication
-        (← client.session.state.atomically get) "2".toUTF8)
+    let state ← client.session.state.atomically get
+    match fault with
+    | .peerFatal =>
+      let fatal ← IO.ofExcept (_root_.Tls.Client.sealFatalAlert state 80)
+      client.session.state.atomically (set fatal.state)
+      (client.session.socket.send fatal.wireBytes).block
+    | .badMac =>
+      let record ← IO.ofExcept (_root_.Tls.Client.sealApplication state "2".toUTF8)
       client.session.state.atomically (set record.state)
       let i := record.wireBytes.size - 1
       (client.session.socket.send (record.wireBytes.set! i (record.wireBytes[i]! ^^^ 1))).block
-    else
+    | .eof =>
       client.session.abort
       client.session.socket.shutdown.block
     check ((← waitForTask finished.result? "handler cancellation") == some (408, true))
       "truncated HTTPS request accepted as a complete JSON body"
-    expectPeerError server (if badMac then .recordLayer .authenticationFailed else .unexpectedEOF)
+    match fault with
+    | .eof => expectPeerError server .unexpectedEOF
+    | .badMac =>
+      expectPeerError server (.recordLayer .authenticationFailed)
+      checkAlert state.readKeys? (← (readShutdown client.session.socket).block) badRecordMac
+    | .peerFatal =>
+      expectPeerError server (.peerAlert 2 80)
+      check (← (readShutdown client.session.socket).block).isEmpty "server replied to peer fatal alert"
     check (!(← parent.isCancelled)) "one TLS fault cancelled the caller"
   finally client.close.block
 
@@ -380,6 +561,41 @@ private def failedWriter (root : String) (serverConfig : IO _root_.Tls.Server.Co
     IO.ofExcept (← waitForTask server "failed writer shutdown")
     check (!(← parent.isCancelled)) "TLS writer cancelled the caller"
   finally client.close.block
+
+/-- One long-lived acceptor owns many connections. Check the actual child ID
+array and selector registrations, since counting live contexts misses stale IDs. -/
+private def cancellationRetention (root : String) (serverConfig : IO _root_.Tls.Server.Config) : IO Unit := do
+  let parent ← Std.CancellationContext.new
+  let current ← IO.mkRef (none : Option Std.CancellationContext)
+  let app : HttpLean.Server.Application := {
+    handle := fun _ => do
+      current.set (some (← ContextAsync.getContext))
+      pure (HttpLean.Server.text 200 "ok")
+  }
+  let count := 101
+  let (address, server) ← startTlsPeer (count := count) fun socket => do
+    ContextAsync.runIn parent <| HttpLean.Transport.serveTlsConnection socket (← serverConfig)
+      app { maxRequests := 1 }
+    let some retired ← current.modifyGet (fun ctx => (ctx, none))
+      | throw (IO.userError "missing connection context")
+    check (← retired.isCancelled) "connection context outlived its owner"
+  let client ← HttpLean.Transport.create {
+    trustAnchorsPEM := some root, client := { maximumIdleConnections := 0 }
+  }
+  try
+    for _ in [:count] do
+      let response ← requireOk (← client.send { url := tlsUrl address })
+      check (response.status == 200) "connection retirement request"
+  finally
+    client.close
+    (Async.ofAsyncTask server).block
+  let state ← parent.state.atomically get
+  let some (_, children) := state.tokens.get? parent.id
+    | throw (IO.userError "cancelled parent of retired connections")
+  check (state.tokens.size == 1 && children.isEmpty && state.id == 1)
+    "retired child IDs retained by acceptor"
+  check (← parent.token.state.atomically do return (← get).consumers.isEmpty)
+    "retired shutdown watcher retained by acceptor"
 
 private def cancelledHandshake (serverConfig : IO _root_.Tls.Server.Config) : IO Unit := do
   let parent ← Std.CancellationContext.new
@@ -510,9 +726,11 @@ private def tls (rootPath serverDer serverKey clientDer clientKey : String) : IO
     session.close) (.peerAlert 2 42)
   tlsClosure root serverConfig
   serverShutdown root serverConfig
-  truncatedRequest root serverConfig false
-  truncatedRequest root serverConfig true
+  requestBodyFaults root serverConfig
+  for fault in [RequestFault.eof, .badMac, .peerFatal] do
+    truncatedRequest root serverConfig fault
   failedWriter root serverConfig
+  cancellationRetention root serverConfig
   cancelledHandshake serverConfig
   cancelledWrite root serverConfig
 

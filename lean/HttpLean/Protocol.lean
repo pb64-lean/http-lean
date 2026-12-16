@@ -1,5 +1,6 @@
 import HttpLean.Types
 import HttpLean.Url
+import HttpLean.Validation
 
 namespace HttpLean.Protocol
 
@@ -9,17 +10,15 @@ open Std.Http.Protocol.H1
 existing HTTP/2 and WebSocket libraries, which own those protocol transitions. -/
 def renderHead (config : Config) (request : Request) (url : Url.Uri) (bodyLength : Nat) :
     Except Error ByteArray := do
-  if (Std.Http.Header.Name.ofString? request.method).isNone || request.method == "CONNECT" then
+  if !Validation.token request.method || request.method == "CONNECT" then
     throw .invalidMethod
   if bodyLength > config.maximumRequestBytes then throw .requestTooLarge
-  if url.requestTarget.toUTF8.size > 8192 then throw .invalidUrl
-  match Std.Http.RequestTarget.parse? url.requestTarget with
-  | some (.originForm _ _) => pure ()
-  | _ => throw .invalidUrl
+  unless Url.validRequestTarget url.requestTarget do throw .invalidUrl
   let mut lines := ""
   let mut size := 0
   for (name, value) in request.headers do
-    if (Std.Http.Header.Name.ofString? name).isNone ||
+    -- Validate the exact wire strings before Std trims any boundary whitespace.
+    if !Validation.token name || !Validation.headerValue value ||
         (Std.Http.Header.Value.ofString? value).isNone then throw .invalidHeader
     if #["host", "content-length", "transfer-encoding", "connection", "upgrade", "expect", "trailer", "proxy-authorization"].contains name.toLower then
       throw .invalidHeader
@@ -56,7 +55,10 @@ def Decoder.create (config : Config) (method : String) (maximum : Nat) : Decoder
     config := {
       maxMessages := 2
       maxHeaderBytes := config.maximumHeaderBytes
-      maxBodySize := max maximum 1
+      -- Std streams partial chunk data. Its independent chunk-size ceiling
+      -- must track the remaining response budget even above the default 8 MiB.
+      maxChunkSize := maximum
+      maxBodySize := maximum
       enableKeepAlive := true
       agentName := none
     }
@@ -86,18 +88,25 @@ private partial def advance (decoder : Decoder) : Except Error Decoder := do
   checkMachine machine
   if !step.output.isEmpty then throw .protocol
   let mut decoder := { decoder with machine }
+  let mut informational := false
   for event in step.events do
     match event with
     | .endHeaders head =>
         if head.status.toCode == 101 then throw .protocol
-        if !head.status.isInformational then
+        if head.status.isInformational then
+          informational := true
+        else
           if decoder.head.isSome then throw .protocol
           decoder := { decoder with head := some head }
     | .failed .entityTooLarge => throw .responseTooLarge
     | .failed _ => throw .protocol
     | _ => pure ()
   decoder ← drain decoder
-  if decoder.machine.canPullBodyNow then advance decoder else pure decoder
+  -- Std resets to needStartLine after each 1xx. Only repeat on actual
+  -- progress so a partial next status line waits for another feed.
+  if decoder.machine.canPullBodyNow || (informational && !decoder.machine.reader.input.atEnd) then
+    advance decoder
+  else pure decoder
 
 def Decoder.feed (decoder : Decoder) (bytes : ByteArray) : Except Error Decoder :=
   advance { decoder with machine := decoder.machine.feed bytes }

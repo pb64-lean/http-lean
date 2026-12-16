@@ -52,6 +52,28 @@ private def origins : IO Unit := do
       "https://[broken", "https://", "file://example.com"] do
     check (!(Url.parseOrigin value).isOk) "origin-only syntax rejected"
 
+private def longTargets : IO Unit := do
+  let origin := "https://example.com"
+  let key := String.ofList (List.replicate 300 'x') ++ "%2Fpart"
+  let token := String.ofList (List.replicate 2048 'a') ++ "+%2b"
+  let target := "/bucket/" ++ key ++ "?token=" ++ token
+  let .ok uri := Url.parseInitial (origin ++ target) | throw (IO.userError "long URL")
+  let .ok bytes := Protocol.renderRequest {} { url := uri.absoluteUri } uri
+    | throw (IO.userError "long request target")
+  check ((String.fromUTF8? bytes).any (·.startsWith ("GET " ++ target ++ " HTTP/1.1\r\n")))
+    "long key and query retain exact wire spelling"
+  for location in [uri.absoluteUri, target, "./" ++ key ++ "?token=" ++ token] do
+    check (Url.resolveLocation uri location == .ok uri) "long redirect target"
+  for suffix in ["%", "%FF", "\r\n", "?token=%ZZ"] do
+    check (!(Url.parseInitial (origin ++ "/" ++ key ++ suffix)).isOk)
+      "long URLs retain strict syntax and path UTF-8 checks"
+  let path := "/" ++ String.ofList (List.replicate 8190 'x')
+  let .ok exact := Url.parseInitial (origin ++ path ++ "?")
+    | throw (IO.userError "8192-byte target")
+  check ((Protocol.renderRequest {} { url := exact.absoluteUri } exact).isOk) "exact target budget"
+  check (!(Url.parseInitial (exact.absoluteUri ++ "x")).isOk) "combined path and query limit"
+  check (!(Url.resolveLocation exact "?x").isOk) "combined redirect target limit"
+
 private def bodies : IO Unit := do
   let chunks ← IO.mkRef ([.ok (some "ab".toUTF8), .ok (some ByteArray.empty),
     .ok (some "cd".toUTF8), .ok none] : List (Except String (Option ByteArray)))
@@ -71,6 +93,7 @@ def primitives : IO Unit := do
   encoding
   validation
   origins
+  longTargets
   bodies
 
 end HttpLean.Test

@@ -79,6 +79,27 @@ def absoluteUri (uri : Uri) : String :=
 
 end Uri
 
+-- A single encoded object key may span the path budget. Use the same Std
+-- limits for absolute URLs, relative redirects and the final wire target.
+private def maximumTargetBytes := 8192
+
+private def uriConfig : Std.Http.URI.Config := {
+  maxSegmentLength := maximumTargetBytes
+  maxTotalPathLength := maximumTargetBytes
+  maxQueryLength := maximumTargetBytes
+}
+
+private def parseFully? (parser : Std.Internal.Parsec.ByteArray.Parser α) (input : String) :
+    Option α :=
+  (parser <* Std.Internal.Parsec.eof).run input.toUTF8 |>.toOption
+
+/-- Check the origin-form target, including the combined path and query budget. -/
+def validRequestTarget (target : String) : Bool :=
+  target.utf8ByteSize <= maximumTargetBytes &&
+    match parseFully? (Std.Http.URI.Parser.parseRequestTarget uriConfig) target with
+    | some (.originForm _ _) => true
+    | _ => false
+
 private def splitOnce (separator value : String) : String × Option String :=
   match value.splitOn separator with
   | [] => (value, none)
@@ -129,7 +150,7 @@ private def parseAbsolute
     (strictSchemeSpelling : Bool) :
     Except ParseError Uri := do
   let (scheme, schemePrefix) ← parsedScheme input strictSchemeSpelling
-  let parsed ← match Std.Http.URI.parse? input with
+  let parsed ← match parseFully? (Std.Http.URI.Parser.parseURI uriConfig) input with
     | some uri => pure uri
     | none => throw .invalidUri
   let authority ← match parsed.authority with
@@ -142,13 +163,15 @@ private def parseAbsolute
   let _ ← match decodedPath? parsed.path with
     | some path => pure path
     | none => throw .invalidPathUtf8
-  pure {
+  let uri : Uri := {
     scheme
     host := authority.host
     explicitPort := port
     encodedPath
     encodedQuery
   }
+  if uri.requestTarget.utf8ByteSize > maximumTargetBytes then throw .invalidUri
+  pure uri
 
 /-- Parse an exact lower-case `http://` or `https://` initial URI. -/
 def parseInitial (input : String) : Except ParseError Uri := do
@@ -197,10 +220,10 @@ private def validateRelativeReference (location : String) : Bool :=
       "http://relative.invalid" ++ location
     else
       "http://relative.invalid/" ++ location
-  (Std.Http.URI.parse? candidate).isSome
+  (parseFully? (Std.Http.URI.Parser.parseURI uriConfig) candidate).isSome
 
 private def normalizeAbsolutePath (path : String) : Option String := do
-  let parsed ← Std.Http.URI.Path.parse? path
+  let parsed ← parseFully? (Std.Http.URI.Parser.parsePath uriConfig true true) path
   if !parsed.absolute then none else
   let _ ← decodedPath? parsed
   let normalized := toString parsed.normalize
@@ -249,7 +272,9 @@ def resolveLocation (current : Uri) (location : String) : Except ResolveError Ur
           match mergeRelativePath current.encodedPath path with
           | some normalized => pure (normalized, query)
           | none => throw .invalidLocation
-        pure { current with encodedPath, encodedQuery }
+        let target := { current with encodedPath, encodedQuery }
+        if target.requestTarget.utf8ByteSize > maximumTargetBytes then throw .invalidLocation
+        pure target
 
 
 end HttpLean.Url

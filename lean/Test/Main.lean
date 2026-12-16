@@ -18,7 +18,7 @@ private def wire (status : Nat) (body : String) (headers : String := "") : ByteA
   s!"HTTP/1.1 {status} Response\r\nContent-Length: {body.toUTF8.size}\r\n{headers}\r\n{body}".toUTF8
 
 private def decode (chunks : Array ByteArray) (maximum : Nat := 100)
-    (method : String := "GET") : Except Error (Response × Bool) := do
+    (method : String := "GET") (allowEOF : Bool := true) : Except Error (Response × Bool) := do
   let mut decoder := Protocol.Decoder.create {} method maximum
   let mut body := ByteArray.empty
   for chunk in chunks do
@@ -29,6 +29,7 @@ private def decode (chunks : Array ByteArray) (maximum : Nat := 100)
   match ← decoder.completed? with
   | some (response, reuse) => pure ({ response with body }, reuse)
   | none =>
+      unless allowEOF do throw .protocol
       decoder ← decoder.finish
       let (chunks, next) := decoder.takeChunks
       decoder := next
@@ -45,10 +46,22 @@ private def protocolTests : IO Unit := do
   let chunked := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n".toUTF8
   check ((← ok (decode #[chunked] 5)).1.body == "abcde".toUTF8) "chunked response"
   check ((decode #[chunked] 4).isError) "chunked overflow"
+  let metadata := ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" ++
+    "3;ext=token;quoted=\"a b\"\r\nabc\r\n0\r\nX-Check: yes\r\n\r\n").toUTF8
+  for input in #[#[metadata], metadata.data.map fun byte => ByteArray.mk #[byte]] do
+    let (response, reuse) ← ok (decode input 3 (allowEOF := false))
+    check (response.status == 200 && response.body == "abc".toUTF8 && reuse)
+      "contiguous and fragmented chunk extensions and trailers"
   check ((decode #["HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab".toUTF8]).isError) "truncated framing"
   check ((decode #[wire 200 "x" ++ wire 200 "y"]).isError) "unsolicited trailing response"
   check ((decode #["HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n".toUTF8]).isError) "ambiguous framing"
-  check ((← ok (decode #["HTTP/1.1 103 Early Hints\r\n\r\n".toUTF8 ++ wire 200 "x"])).1.status == 200) "informational response"
+  let hints := "HTTP/1.1 103 Early Hints\r\n\r\n".toUTF8
+  let final := wire 200 "x"
+  for input in #[#[hints ++ final], #[hints ++ hints ++ final],
+      #[hints ++ final.extract 0 4, final.extract 4 final.size]] do
+    let (response, reuse) ← ok (decode input (allowEOF := false))
+    check (response.status == 200 && response.body == "x".toUTF8 && reuse)
+      "buffered informational responses complete without EOF"
   check ((← ok (decode #["HTTP/1.1 204 No Content\r\n\r\n".toUTF8] 0)).1.body.isEmpty) "empty response budget"
   check ((← ok (decode #["HTTP/1.1 200 OK\r\nContent-Length: 99999\r\n\r\n".toUTF8] 0 "HEAD")).1.body.isEmpty) "HEAD representation length"
   let lengthlessHead ← ok (decode #["HTTP/1.1 200 OK\r\n\r\n".toUTF8] 0 "HEAD")
@@ -61,8 +74,47 @@ private def protocolTests : IO Unit := do
   check ((Url.resolveLocation uri "http://example.com/").isError) "TLS downgrade denied"
   check ((← ok (Url.resolveLocation uri "../next?")).requestTarget == "/next?") "relative redirect raw empty query"
   check ((Protocol.renderRequest {} { url := uri.absoluteUri, method := "PUT", body := "body".toUTF8 } uri).isOk) "generic method"
-  check ((Protocol.renderRequest {} { url := uri.absoluteUri, headers := #[("X", "a\r\nb")] } uri).isError) "header injection"
-  check ((Protocol.renderRequest {} { url := uri.absoluteUri, headers := #[("Content-Length", "5")] } uri).isError) "caller framing denied"
+  for method in #[" GET", "GET\t", "GET\r\n", "\nGET"] do
+    check ((Protocol.renderRequest {} { url := uri.absoluteUri, method } uri).isError)
+      "raw method token required"
+  for name in #["Content-Length", " Content-Length", "content-Length\t", " X", "X\r\n"] do
+    check ((Protocol.renderRequest {} { url := uri.absoluteUri, headers := #[(name, "5")] } uri).isError)
+      "invalid header names and caller framing denied"
+  for value in #["a\r\nb", "a\r\n", "\ra", "a\n", "a\r", "\na"] do
+    check ((Protocol.renderRequest {} { url := uri.absoluteUri, headers := #[("X", value)] } uri).isError)
+      "raw header value injection denied"
+
+private def largeChunkTest : IO Unit := do
+  -- One chunk of 8 MiB + 1, delivered across 16 KiB reads.
+  let start := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n800001\r\n".toUTF8
+  let block := ByteArray.mk (Array.replicate 16384 42)
+  let reads := #[start] ++ Array.replicate 512 block ++ #["x\r\n0\r\n\r\n".toUTF8]
+  let next ← IO.mkRef 0
+  let connector : Connector := fun _ _ => pure (.ok {
+    send := fun _ _ => pure (.ok ())
+    recv := fun _ => do
+      let index ← next.modifyGet fun i => (i, i + 1)
+      pure (.ok reads[index]?)
+    close := pure ()
+  })
+  let request : Request := { url := "https://a.test/object" }
+  let client ← Client.createWith connector
+  let result ← client.stream request fun _ => pure ()
+  client.close
+  check (match result with | .error .responseTooLarge => true | _ => false)
+    "default chunk limit rejects oversized announcement"
+  check ((← next.get) == 1) "oversized chunk rejected before payload reads"
+  next.set 0
+  let size := 8 * 1024 * 1024 + 1
+  let client ← Client.createWith connector { maximumResponseBytes := size }
+  let delivered ← IO.mkRef 0
+  let result ← client.stream request fun data => do
+    check (data.size <= block.size) "incremental chunk delivery"
+    delivered.modify (· + data.size)
+  client.close
+  let response ← ok result
+  check (response.status == 200 && response.body.isEmpty && (← delivered.get) == size)
+    "configured response limit permits streaming one large chunk"
 
 private def redirectTests : IO Unit := do
   let current ← ok <| Url.parseInitial "https://a.test/start"
@@ -200,6 +252,44 @@ private def clientTests : IO Unit := do
   | .ok () => pure ()
   check ((← closes.atomically get) == 1) "active connection closed once"
 
+private def poolClockTests : IO Unit := do
+  let request : Request := { url := "https://a.test/" }
+  for cleanup in [false, true] do
+    let peer ← fake (Array.replicate 3 (wire 200 "ok"))
+    let armed ← IO.mkRef false
+    let failNext ← IO.mkRef false
+    let clock : IO Nat := do
+      if ← failNext.swap false then throw (IO.userError "pool clock")
+      return 100
+    -- On the second request, canReuse runs after removal (one send) and
+    -- again before recording the idle timestamp (two sends).
+    let expectedSends := if cleanup then 2 else 1
+    let client ← Client.createWith (fun url deadline => do
+      let connection ← ok (← peer.connector url deadline)
+      return .ok { connection with canReuse := do
+        if (← armed.get) && (← peer.sent.get).size == expectedSends then
+          armed.set false
+          failNext.set true
+        return true }) { maximumConnections := 1 } clock
+    check ((← ok (← client.send request)).status == 200) "prime idle pool"
+    armed.set true
+    let second ← client.send request
+    check (!(← armed.get) && !(← failNext.get)) "second request triggered the clock failure"
+    if cleanup then
+      check ((← ok second).status == 200) "cleanup clock failure preserves response"
+    else
+      check (second matches .error .transport) "checkout clock failure reported as transport"
+    check ((← peer.closed.get) == 1 && (← peer.sent.get).size == expectedSends)
+      "clock failure retires the owned connection without replay"
+    check ((← ok (← client.send request)).status == 200) "clock failure releases admission"
+    let closing ← IO.asTask client.close
+    let deadline := (← IO.monoMsNow) + 2000
+    while !(← IO.hasFinished closing) do
+      check ((← IO.monoMsNow) < deadline) "client close stalled after clock failure"
+      IO.sleep 1
+    IO.ofExcept (← IO.wait closing)
+    check ((← peer.opened.get) == 2 && (← peer.closed.get) == 2) "each connection closed once"
+
 private def request (path : Array String := #[]) (method : String := "GET")
     (body : String := "") (contentType : String := "application/json") : IO Server.Incoming := do
   pure {
@@ -258,6 +348,16 @@ private def serverTests : IO Unit := do
   check ((← parse (← request #[] "POST" "{bad") 20).isError) "invalid JSON"
   check ((← parse (← request #[] "POST" "123") 2).isError) "JSON byte limit"
   check ((← parse (← request #[] "POST" "42" "text/plain") 20).isError) "JSON content type"
+  -- Connection cleanup can cancel the context before the handler resumes.
+  -- The stream's terminal framing error must survive either selector winning.
+  let ctx ← Std.CancellationContext.new
+  let incoming ← request #[] "POST"
+  let stream ← Std.Http.Body.mkStream.block
+  (stream.closeWithError (IO.userError (toString Std.Http.Protocol.H1.Error.entityTooLarge))).block
+  ctx.cancel .cancel
+  let result ← (ContextAsync.runIn ctx (Server.jsonBody (α := Nat) { incoming with body := stream })).block
+  check (match result with | .error response => response.status == 413 | _ => false)
+    "request framing error preserved through cancellation"
   let order ← IO.mkRef #[]
   let layer := fun (n : Nat) (next : Server.Handler) incoming => do
     order.modify (·.push n)
@@ -309,11 +409,38 @@ private def absoluteDeadlineTests : IO Unit := do
   check ((← peer.opened.get) == 1 && (← peer.closed.get) == 1) "no replacement opened after deadline"
   client.close
 
+  -- Exercise both the receive boundary and two callbacks from a single read.
+  -- The first sink can spend the entire remaining budget synchronously.
+  let head := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n".toUTF8
+  let both := head ++ "1\r\nb\r\n0\r\n\r\n".toUTF8
+  for (input, lateReceive) in [(both, true), (both, false), (head, false)] do
+    now.set 100
+    let reads ← IO.mkRef 0
+    let received ← IO.mkRef ByteArray.empty
+    let client ← Client.createWith (fun _ _ => pure (.ok {
+      send := fun _ _ => pure (.ok ())
+      recv := fun deadline => do
+        reads.modify (· + 1)
+        if lateReceive then now.set deadline
+        return .ok (some input)
+      close := pure ()
+    })) {} now.get
+    let result ← client.streamBefore request 105 fun chunk => do
+      received.modify (· ++ chunk)
+      now.set 105
+    client.close
+    check (match result with | .error .timeout => true | _ => false) "expired stream"
+    check ((← reads.get) == 1) "no further receive after sink deadline"
+    check ((← received.get) == (if lateReceive then .empty else "a".toUTF8))
+      "no sink callback at or after the deadline"
+
 def main : IO Unit := do
   HttpLean.Test.primitives
   protocolTests
+  largeChunkTest
   redirectTests
   clientTests
+  poolClockTests
   uploadTests
   serverTests
   absoluteDeadlineTests

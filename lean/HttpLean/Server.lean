@@ -26,16 +26,37 @@ def text (status : Nat) (body : String) : Response :=
 def json [Lean.ToJson α] (status : Nat) (value : α) : Response :=
   { status, headers := #[("content-type", "application/json")], body := (Lean.toJson value).compress.toUTF8 }
 
-/-- Read without appending an over-limit chunk. Cancellation is distinct from
-normal end-of-body, so a truncated JSON document cannot become valid by accident. -/
+/-- Std reports terminal body failures through `closeWithError`. Its connection
+driver owns the wire response. Keep the same status at the handler boundary
+without returning any diagnostic text or partial body to the application. -/
+private def bodyError (error : IO.Error) (cancelled : Bool) : Response :=
+  match error with
+  | .userError "request body timeout" => text 408 "request body timeout"
+  | .userError "connection closed before request body completed" =>
+    if cancelled then text 408 "request cancelled" else text 400 "invalid request body"
+  | .userError message =>
+    if message == toString Std.Http.Protocol.H1.Error.entityTooLarge then
+      text 413 "request body too large"
+    else text 400 "invalid request body"
+  | _ => text 400 "invalid request body"
+
+/-- Read without appending an over-limit chunk. Cancellation and terminal
+stream errors are distinct from normal end-of-body. -/
 def readBody (incoming : Incoming) (maximum : Nat) :
     ContextAsync (Except Response ByteArray) := do
-  let receive : ContextAsync (Except Unit (Option ByteArray)) := do
-    let chunk? ← Std.Http.Body.Stream.NextChunk.nextChunk incoming.body
-    if ← ContextAsync.isCancelled then return .error ()
-    return .ok (chunk?.map (·.data))
+  let receive : ContextAsync (Except Response (Option ByteArray)) := do
+    try
+      let chunk? ← Std.Http.Body.Stream.NextChunk.nextChunk incoming.body
+      if ← ContextAsync.isCancelled then
+        -- Final cleanup can cancel the context after Std has recorded a
+        -- framing failure. If cancellation won the selector, surface that
+        -- terminal error without waiting or consuming any more input.
+        if ← incoming.body.isClosed then discard <| incoming.body.tryRecv
+        return .error (text 408 "request cancelled")
+      return .ok (chunk?.map (·.data))
+    catch error => return .error (bodyError error (← ContextAsync.isCancelled))
   return (← Body.readBounded receive maximum).mapError fun
-    | .receive _ => text 408 "request cancelled"
+    | .receive error => error
     | .limit => text 413 "request body too large"
 
 def jsonBody [Lean.FromJson α] (incoming : Incoming) (maximum : Nat := 1024 * 1024) :
