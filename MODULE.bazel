@@ -4,9 +4,9 @@ bazel_dep(name = "rules_lean", version = "0.1.0")
 bazel_dep(name = "rules_shell", version = "0.6.1")
 archive_override(
     module_name = "rules_lean",
-    integrity = "sha256-QtyGzj4As3n0g/tis/RC1UeEKh9fmNVnYxISRIls9+E=",
-    strip_prefix = "rules_lean-1113dfd84f3931edfe359710dc3bd3f4749d6307",
-    urls = ["https://github.com/pb64-lean/rules_lean/archive/1113dfd84f3931edfe359710dc3bd3f4749d6307.tar.gz"],
+    integrity = "sha256-gqaNykmztEYMDSP01ykwB0FV3GUVpvuHs/xKlj4QsfY=",
+    strip_prefix = "rules_lean-adb58bc254ef17660fe151877ec87247eda17756",
+    urls = ["https://github.com/pb64-lean/rules_lean/archive/adb58bc254ef17660fe151877ec87247eda17756.tar.gz"],
 )
 bazel_dep(name = "http2-lean", version = "0.1.0", repo_name = "http2_lean")
 archive_override(
